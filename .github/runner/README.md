@@ -24,8 +24,8 @@ Everything below is about the workflows that read `CI_RUNNER_LABEL` — as of 20
   PUBLIC MIRROR and is skipped here, so it costs this repo nothing either way.
 - `npm-audit`, `renderer-ci` — **moved to this runner on 2026-08-02.** They used to be described
   here as "cheap and infrequent, so there was no bill to save." That reasoning was overtaken by an
-  operator instruction — *"i do not want any more billed hosted runs"* — which is categorical rather
-  than a cost threshold.
+  operator instruction that no run should be billed on hosted runners any more, which is
+  categorical rather than a cost threshold.
 
   **The trade that move accepts, stated so it is a decision and not a surprise:** both run `npm ci`,
   which executes dependency lifecycle scripts, and the dependabot PRs that trigger them are exactly

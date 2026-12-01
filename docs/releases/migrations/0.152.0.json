@@ -1,0 +1,46 @@
+{
+  "schema": "minervit-release-migration-report/v1",
+  "version": "0.152.0",
+  "wipSafe": true,
+  "behaviorChanges": [
+    "`tautline standards` prints the UI design standards an installation carries, and generated adapters tell build agents to follow them only where the installation carries design standards. The public release carries none: there `tautline standards` says so in one line and exits 0. Backlog items carry labels on all three providers.",
+    "`tautline board list` orders cards by the board's Priority column; `--position` prints the raw board order.",
+    "Generated adapters gain the host-memory, PR-batching and escaped-bug lines, and the design-standards line where the installation carries design standards (the public release carries none); the lean adapter byte cap rises from 2048 to 2927.",
+    "`tautline-ops` gains the `build-heartbeat` and `heartbeat-mode` skills. A Build Heartbeat portal and its collector are not part of this release.",
+    "The builder guard ships with no built-in repository entries. An organisation's own protected releases and its one admitted workflow dispatch come from `builder_guard_operator_rules.json` beside the guard in that organisation's private checkout.",
+    "The builder guard reads clustered short flags and shell option clusters the way `gh` and the shell do, recognises `gh` and `git` behind a wrapper's boolean flag, and finds a lane's builder marker from any subdirectory of its checkout.",
+    "An update policy value that is not `signed`, `pinned`, `warn` or `unverified` is read as `pinned` instead of `warn`, and when the two spellings of the variable disagree the stricter applies.",
+    "Under the `signed` update policy the signer allowlist matches only the full fingerprint of the key git verified.",
+    "`tautline` stops with one clear line on a Python older than 3.12; hook commands are unaffected.",
+    "`tautline init` validates before it writes, `init --force` keeps the settings it does not ask about, and the integration branch no longer defaults to a checked-out feature branch. `init --yes` stops and asks for `--branch <name>` when a repository has several branches and nothing says which is the integration branch.",
+    "A file Tautline creates for the first time takes its permissions from the umask instead of always `0644`; a file that already exists keeps the permissions it has.",
+    "`tautline inbox` and `tautline decisions-report` exit 1 with a message when no project can be loaded, instead of reporting an empty inbox, and do not look for a project above the git checkout they are run from.",
+    "This repository's own backlog files and the Build Heartbeat deploy workflow are no longer part of the public repository."
+  ],
+  "requiredMigrations": [],
+  "optionalMigrations": [
+    {
+      "id": "reslim-for-new-adapter-lines",
+      "surface": "project-adapter",
+      "command": "tautline slim --target .",
+      "description": "Re-run in each lean project to add the host-memory, PR-batching and bug-test-gap lines to its generated CLAUDE.md and AGENTS.md, and the design-standards line where the installation carries design standards (the public release carries none); generated files report drift until then. A project with handwritten instruction files adds the lines by hand."
+    },
+    {
+      "id": "signer-allowlist-full-fingerprints",
+      "surface": "machine-config",
+      "command": "tautline install-cli --dry-run",
+      "description": "Only for installs on the `signed` update policy with a signer allowlist: rewrite each allowlist entry as a full key fingerprint before updating. An entry written as a name, an email address or a short key ID now holds every update. The dry run prints where the configuration lives."
+    },
+    {
+      "id": "update-cli-before-protected-branches",
+      "surface": "project-adapter",
+      "command": "tautline install-cli",
+      "description": "Update every machine's CLI before adding release.protectedBranches or release.workflows to a project adapter; CLIs older than 0.151.0 reject those keys."
+    }
+  ],
+  "deprecatedSurfaces": [],
+  "productsTested": [],
+  "rollbackNotes": [
+    "Adapters without release.protectedBranches or release.workflows remain compatible with 0.150.1. Returning to 0.150.1 removes `issue close`, `tautline standards`, the protected-branch guard and the Build Heartbeat skills; issues already closed stay closed, and generated instruction files written by this version report drift there until re-rendered."
+  ]
+}

@@ -1,4 +1,5 @@
 usage: tautline sync-methodology [-h] [--project PROJECT] [--target TARGET]
+                                 [--channel {experimental,stable}]
                                  [--skip-update] [--no-remote]
                                  [--allow-non-main]
                                  [--auto-rescue-local-changes]
@@ -11,15 +12,19 @@ options:
                         track/WIP checks.
   --target TARGET       Adopter repo whose framework pin and WIP state should
                         gate the sync.
+  --channel {experimental,stable}
+                        Override the update channel for this sync. Otherwise
+                        use the target project pin, then the machine channel
+                        (default stable).
   --skip-update
   --no-remote
   --allow-non-main      Allow sync from a non-main methodology checkout for
                         intentional methodology development.
   --auto-rescue-local-changes
                         Preserve dirty methodology checkout changes on a local
-                        rescue branch, reset release main to upstream, and re-
-                        run. This is already the default when invoked from
-                        outside the methodology repo.
+                        rescue branch, reset the selected release branch to
+                        upstream, and re-run. This is already the default when
+                        invoked from outside the methodology repo.
   --no-auto-rescue-local-changes
                         Disable project-startup auto-rescue and fail closed on
                         dirty stale methodology checkouts.

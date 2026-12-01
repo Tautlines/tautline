@@ -5,20 +5,19 @@
 
 ## Where's the example media?
 
-**Not in git — on purpose.** This capability's core rule is that generated media
-never lives in git; videos, posters, screenshots, clips, and thumbnails go to
-S3 + CloudFront and are referenced by URL. The package models that rule, so no
-media binary is committed here.
+**Not in git — on purpose.** Generated media (videos, posters, screenshots, clips and
+thumbnails) is not committed, so no media binary is committed here.
 
-To produce the example video from the record above:
+To produce the example video from the record above, set up the renderer kit as described in
+`../renderer-kit/README.md` (a standalone Remotion project, built with its own npm scripts; no
+`tautline` command installs or runs it), then render with the record as props:
 
 ```bash
-tautline iteration-review-renderer-setup
-cd ~/.local/state/minervit/renderer-kit
+cd ~/iteration-review-renderer
 npx remotion render src/index.ts IterationReview /tmp/example-saas-order-catalog-taxonomy.mp4 \
-  --props=<methodology-repo>/plugins/tautline-ops/skills/iteration-review/examples/example-saas-order-catalog-taxonomy.goal-review.json
+  --props=path/to/examples/example-saas-order-catalog-taxonomy.goal-review.json
 ```
 
-In production the rendered file and any page screenshots/posters/clips are
-uploaded to object storage and the `/iteration-review` page references them via
-CloudFront URLs (`videoUrl`, `posterUrl`, `highlight.image`, `usage[].src`).
+Where the rendered file goes afterwards is up to you. The current CLI does not upload it or publish
+a page for it. The record's media fields (`videoUrl`, `posterUrl`, `highlight.image`,
+`usage[].src`) hold whatever URLs you host the files at.

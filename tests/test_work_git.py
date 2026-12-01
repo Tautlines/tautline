@@ -202,6 +202,28 @@ def test_deadline_kills_git_and_descendant_with_open_pipes(tmp_path):
                 pass
 
 
+def test_deadline_cleanup_survives_a_group_that_can_no_longer_be_signalled(tmp_path, monkeypatch):
+    """macOS answers EPERM, not ESRCH, when every process left in a group is a zombie. The
+    timeout must still be reported as a timeout, not as a permission error."""
+    import os
+    import sys
+
+    real_killpg = os.killpg
+
+    def killpg_then_eperm(pgid, sig):
+        try:
+            real_killpg(pgid, sig)  # really stop git, then answer as macOS can
+        except ProcessLookupError:
+            pass
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(work_git.os, "killpg", killpg_then_eperm)
+    git(tmp_path, "init")
+    command = f"!{sys.executable} -c 'import time; time.sleep(30)'"
+    with pytest.raises(work_git.SyncError, match="time budget expired"):
+        work_git._run(tmp_path, ["-c", "alias.stall=" + command, "stall"], time.monotonic() + 0.3)
+
+
 def test_metadata_publish_does_not_run_project_hooks(clones):
     a, _, _ = clones
     hook = a / ".git" / "hooks" / "pre-push"

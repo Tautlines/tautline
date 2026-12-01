@@ -1,13 +1,15 @@
 usage: tautline [-h]
-                {version,install-cli,uninstall-cli,sync-methodology,render-adapters,validate-adapter,public-contract,public-release-check,public-release-export,registry-package,release-tail,release-drift-check,secret-status,cut-release,init-project-adapter,methodology-status,decision-record,lane-status,builder-token,lane-role,builder-env,github-budget-status,stakeholder-question,decisions-report,event-log-path,event-tail,event-rotate,inbox,slim,backlog,board,issue,debt,doctor,red-green-check,init,builder-guard,work,evidence,health}
+                {version,standards,install-cli,uninstall-cli,sync-methodology,render-adapters,validate-adapter,public-contract,public-release-check,public-release-export,registry-package,release-tail,release-drift-check,secret-status,cut-release,init-project-adapter,methodology-status,decision-record,lane-status,builder-token,lane-role,builder-env,github-budget-status,stakeholder-question,decisions-report,event-log-path,event-tail,event-rotate,inbox,slim,backlog,board,issue,debt,doctor,red-green-check,init,builder-guard,work,evidence,health}
                 ...
 
 Minervit AI Delivery Methodology CLI.
 
 positional arguments:
-  {version,install-cli,uninstall-cli,sync-methodology,render-adapters,validate-adapter,public-contract,public-release-check,public-release-export,registry-package,release-tail,release-drift-check,secret-status,cut-release,init-project-adapter,methodology-status,decision-record,lane-status,builder-token,lane-role,builder-env,github-budget-status,stakeholder-question,decisions-report,event-log-path,event-tail,event-rotate,inbox,slim,backlog,board,issue,debt,doctor,red-green-check,init,builder-guard,work,evidence,health}
+  {version,standards,install-cli,uninstall-cli,sync-methodology,render-adapters,validate-adapter,public-contract,public-release-check,public-release-export,registry-package,release-tail,release-drift-check,secret-status,cut-release,init-project-adapter,methodology-status,decision-record,lane-status,builder-token,lane-role,builder-env,github-budget-status,stakeholder-question,decisions-report,event-log-path,event-tail,event-rotate,inbox,slim,backlog,board,issue,debt,doctor,red-green-check,init,builder-guard,work,evidence,health}
     version             Print plugin version, methodology repo commit, and
                         local-vs-remote sync status.
+    standards           Print the design standards build agents must meet, and
+                        the RCA steps for a design-standards-ignored item.
     install-cli         Install the CLI shim + methodology.env; mutates
                         ~/.local/bin and ~/.config/minervit.
     uninstall-cli       Remove the installed CLI shim and methodology.env
@@ -102,9 +104,10 @@ positional arguments:
                         list|show|fields. Read-only -- there is no verb here
                         that moves a card, because the board's order is the
                         director's statement.
-    issue               Read and comment on the board repo's issues:
-                        show|comments|find|comment. The only writes are
-                        comments -- never a label, a state or an assignee.
+    issue               Read, comment on and close the board repo's issues:
+                        show|comments|find|comment|close. The writes are a
+                        comment and a verified close -- never a label, an
+                        assignee or the board.
     debt                File technical debt as a labelled issue -- and NOTHING
                         else: no assignee, no milestone, and never on the
                         product board.

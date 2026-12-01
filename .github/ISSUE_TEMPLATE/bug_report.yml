@@ -25,7 +25,7 @@ body:
       label: Steps to Reproduce
       description: Numbered steps that reliably reproduce the issue, starting from a clean checkout if possible.
       placeholder: |
-        1. Run `minervit-methodology ...`
+        1. Run `tautline ...`
         2. ...
         3. Observe ...
     validations:
@@ -83,7 +83,7 @@ body:
     id: framework-version
     attributes:
       label: Framework Version
-      description: Contents of the repo's `VERSION` file, or `minervit-methodology version`.
+      description: Output of `tautline version`.
     validations:
       required: true
 

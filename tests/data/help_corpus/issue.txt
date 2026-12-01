@@ -1,13 +1,16 @@
 usage: tautline issue [-h] [--target TARGET] [--last K] [--label L] [--text Q]
                       [--state {open,closed,all}] [--body BODY]
-                      [--body-file BODY_FILE] [--json] [--fresh]
-                      {show,comments,find,comment} [number]
+                      [--body-file BODY_FILE] [--pr N] [--evidence N=TEXT]
+                      [--json] [--fresh]
+                      {show,comments,find,comment,close} [number]
 
 positional arguments:
-  {show,comments,find,comment}
+  {show,comments,find,comment,close}
                         show: body, state, labels, assignees and board status.
                         comments: the thread, oldest first. find: issues by
                         label and text. comment: post one stamped comment.
+                        close: close a built issue as completed once every
+                        acceptance criterion has evidence.
   number                The issue number.
 
 options:
@@ -23,5 +26,15 @@ options:
   --body BODY           comment: the comment text.
   --body-file BODY_FILE
                         comment: a file holding the comment text.
+  --pr N                close: a merged PR that built the item (repeatable; at
+                        least one).
+  --evidence N=TEXT     close: how acceptance criterion N (counting from 1, in
+                        the issue's order) was verified. One per criterion;
+                        every criterion needs one. A card with no `Acceptance
+                        criteria`/`Done when` heading closes on criteria you
+                        infer: give --evidence '1=...' --evidence '2=...'
+                        (numbered without gaps; each states a criterion and
+                        how it was met), and the closing comment records them
+                        as inferred.
   --json                Emit a stable JSON envelope.
   --fresh               Bypass the board cache when reading board status.

@@ -23,9 +23,10 @@ grow paragraphs under them. `State` distinguishes what you actually re-ran and w
 what you believe is still true; `Next` is a concrete action (a command, a file, a decision),
 never "continue the work."
 
-`.ai-continuity/` is scratch, the same as `.ai-work/` and `.ai-runs/`: expected to be
-gitignored, never archived by `tautline slim`, and not read by anything except a session start
-and the operator.
+`.ai-continuity/` is scratch, the same as `.ai-work/` and `.ai-runs/`: it is usually
+gitignored, and `tautline init` does not add it to `.gitignore` for you, so add it yourself unless
+you want the handoff committed. Either way `tautline slim` never archives it, tracked or not, and
+nothing reads it except a session start and the operator.
 
 ## Turning it on
 

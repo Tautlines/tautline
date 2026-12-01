@@ -5,6 +5,6 @@ Full narrative entries are archived on
 `CHANGELOG.md` is the concise main-branch release history.
 Migration reports under `docs/releases/migrations/` own compatibility notes.
 
-## 0.150.1 - 2026-09-29
+## 0.152.0 - 2026-12-01
 
 Current release identity for validation. Do not append narrative entries here.

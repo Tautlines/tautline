@@ -56,10 +56,12 @@ def normalize_repo_slug(value: str) -> str | None:
     text = value.strip()
     if not text or text.startswith("<") or " " in text:
         return None
+    # A repository name may contain dots (`socket.io`), so the name runs to the end of the value
+    # less an optional `.git` and trailing slash, rather than stopping at the first dot.
     patterns = [
-        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/.]+)(?:\.git)?$",
-        r"gitlab\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/.]+)(?:\.git)?$",
-        r"(?P<owner>[^/:]+)/(?P<repo>[^/.]+)(?:\.git)?$",
+        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$",
+        r"gitlab\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$",
+        r"(?P<owner>[^/:]+)/(?P<repo>[^/]+?)(?:\.git)?/?$",
     ]
     for pattern in patterns:
         match = re.search(pattern, text)
@@ -165,15 +167,29 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_text_atomic(path: Path, content: str) -> None:
+def write_text_atomic(path: Path, content: str, *, follow_symlink: bool = False) -> None:
     """arch-errors-5: write via a temp file + atomic rename so a crash mid-write never leaves a
     half-written file (e.g. a truncated CLAUDE.md/AGENTS.md that would wedge the next lane start).
+
+    The temp file is created exclusively, under a name nobody else chose, and owner-only from its
+    first byte; just before the rename it takes the destination's mode, or for a new file the mode
+    a plain write would have given it under the process's umask.
+
+    A symlink at `path` is replaced by a regular file unless `follow_symlink` is set, in which
+    case the file it points at is rewritten and the link is left alone. Follow it for a file a
+    person keeps under dotfile management (a project config, the Claude settings); do not for
+    generated instruction files, where one may be linked to another.
     """
+    if follow_symlink and path.is_symlink():
+        path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         final_mode = path.stat().st_mode & 0o777
     except OSError:
-        final_mode = 0o644
+        # The umask can only be read by setting it; set it to owner-only for that instant.
+        umask = os.umask(0o077)
+        os.umask(umask)
+        final_mode = 0o666 & ~umask
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:

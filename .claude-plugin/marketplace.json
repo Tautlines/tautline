@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Tautline — fast, coordinated AI development",
-    "version": "0.150.1"
+    "version": "0.152.0"
   },
   "plugins": [
     {
@@ -17,7 +17,7 @@
     {
       "name": "tautline-ops",
       "source": "./plugins/tautline-ops",
-      "description": "Optional database migration collision skill and iteration-review rendering assets."
+      "description": "Optional skills (the scheduled Build heartbeat, its live/standby switch, database migration collision repair) and iteration-review rendering assets."
     }
   ]
 }

@@ -3,7 +3,7 @@
     "name": "Minervit",
     "url": "https://github.com/tautlines"
   },
-  "description": "Optional database migration collision skill with iteration-review renderer and page assets.",
+  "description": "Optional database migration collision and Build heartbeat skills with iteration-review renderer and page assets.",
   "homepage": "https://github.com/tautlines/tautline",
   "interface": {
     "brandColor": "#2563EB",
@@ -13,13 +13,14 @@
     ],
     "category": "Productivity",
     "defaultPrompt": [
-      "Resolve a database migration collision."
+      "Resolve a database migration collision.",
+      "Set up the Build heartbeat for this product."
     ],
     "developerName": "Minervit",
     "displayName": "Tautline Delivery Ops",
-    "longDescription": "A focused skill for resolving database migration collisions during parallel development. The repository also includes iteration-review renderer and page assets; automatic recap publishing, milestone messaging, journals, and usage collection are not included.",
+    "longDescription": "Skills for resolving database migration collisions during parallel development and for setting up a scheduled Build heartbeat that orchestrates batches, journals for humans to a chat space, and records structured run data. The repository also includes iteration-review renderer and page assets; milestone messaging and usage collection are not included.",
     "privacyPolicyURL": "https://github.com/tautlines/tautline/blob/main/PRIVACY.md",
-    "shortDescription": "Database migration collision repair for parallel work.",
+    "shortDescription": "Migration collision repair and the scheduled Build heartbeat.",
     "termsOfServiceURL": "https://github.com/tautlines/tautline/blob/main/TERMS.md",
     "websiteURL": "https://github.com/tautlines/tautline"
   },
@@ -34,5 +35,5 @@
   "name": "tautline-ops",
   "repository": "https://github.com/tautlines/tautline",
   "skills": "./skills/",
-  "version": "0.150.1"
+  "version": "0.152.0"
 }

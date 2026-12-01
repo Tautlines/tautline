@@ -42,7 +42,7 @@ block gets the local provider with `QUEUE.md`.
 | key | providers | meaning |
 |---|---|---|
 | `provider` | all | `local`, `github` or `jira`. Required. |
-| `path` | local | The queue file, relative to the repository root. Default `QUEUE.md`. |
+| `path` | local | The queue file, joined onto the repository root. Default `QUEUE.md`. `ready/`, `building/` and `done/` sit beside it. Keep it inside the repository: the path is not checked for containment, so `validate-adapter` accepts an absolute path or one with `..`, and `add`, `take` and `done` write wherever it points. |
 | `repo` | github | `owner/name` of the repository whose issues are the backlog. Required. |
 | `label` | github | The issue label that marks a backlog item. Default `backlog`. |
 | `site` | jira | Your Jira **Cloud** site, `https://<your-team>.atlassian.net`. Required. |
@@ -87,6 +87,26 @@ All four accept `--target <path>` (default `.`).
 `done/` directory, the closed issue, or the Done column. It follows the provider's pagination to the
 end, so a backlog longer than one page is fully counted.
 
+## Labels and `design-standards-ignored`
+
+Every item carries the labels its board gives it: a GitHub issue's labels, a Jira issue's `labels`
+field, or — for a local item — a `Labels: a, b` line in the header of the item's spec file (key
+matched without regard to case, first such line, comma-separated). The header is the text above
+the first `## ` heading, outside code fences; a `Labels:` line below that heading is not read.
+`backlog add --body` writes the body straight after the title, so when the body opens with a `## `
+heading, put the `Labels:` line before it. An item labelled `design-standards-ignored` means
+shipped work ignored a standing design standard. `list` prefixes its title with
+`[design-standards-ignored]`, and `take` ends with `design_standards_ignored:` lines telling the agent
+to do the root-cause analysis and standards fix before building. The steps are in `tautline
+standards` on an installation that carries design standards; the public release carries none.
+`tautline issue show` and `tautline board show` print the same notice for a labelled issue, and their
+`--json` envelopes carry a `designStandardsIgnored` boolean. `tautline issue close` looks for a
+labelled issue's root-cause comment (one that says "root cause" or "RCA" and names a `DS-N`) and, in
+that comment or a later one, a link to the Tautline pull request that fixes the cause (presence, not
+merge state). The verification comment and the `--json` envelope (`designStandards`) record what it
+found, and stderr says what is missing. It never refuses the close for it (operator ruling
+2026-10-27).
+
 ## PR reference stamp
 
 The configured provider is the source of truth for what is in progress; git history is a separate
@@ -112,12 +132,16 @@ stamp can read like the reference you would write anyway:
 | github | a GitHub closing keyword: `Closes #42`, `Fixes #42`, `Resolves #42` (bare `#42`, cross-repo `owner/repo#42`, or the full issue URL) |
 | jira | a bare issue key: `PROJ-12` |
 
-When a project's `.tautline.json` names a `backlog` provider, `scripts/check_pr_backlog_ref.py`
-runs as a step in the PR workflow and fails the check when neither the PR title nor its body
-carries a reference in that provider's grammar — showing that provider's forms only, never a
+Tautline's own repository enforces the stamp: its PR workflow runs `scripts/check_pr_backlog_ref.py`
+as a step, and the check fails when this repository's `.tautline.json` names a `backlog` provider
+and neither the PR title nor its body carries a reference in that provider's grammar — showing that provider's forms only, never a
 cross-provider list. It is deterministic and instant: one field, no network call, and no attempt
-to confirm the id is real (that would need a live board). A project with no `backlog` key at all is
-untouched; the check exits 0 having done nothing.
+to confirm the id is real (that would need a live board). With no `backlog` key at all the check
+exits 0 having done nothing.
+
+Nothing installs that step in your project: `tautline init`, `slim` and the other commands add no
+workflow or script. In a project of your own the stamp is a convention that `take` prints and
+nothing checks, unless you run a check of your own in your PR workflow.
 
 The check verifies that a reference is **present**, not that it is load-bearing: it has no
 code-span awareness, so a `Backlog: <id>` sitting inside a quoted example or a code fence still

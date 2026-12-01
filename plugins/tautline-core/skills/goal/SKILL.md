@@ -22,10 +22,11 @@ Write one flat paragraph -- no headings, no bullets, no code fence -- that state
 - A pointer to the plan/spec/issue instead of restating its contents.
 - The scope boundary, when one is worth stating.
 - `Done when:` a falsifiable bar naming the actual handoff line -- merged, or armed to merge
-  without further help (auto-merge or merge queue) -- not a way-station like "a PR is open."
+  without further help (auto-merge or merge queue), several PRs as one batch -- not a way-station
+  like "a PR is open."
 - One proof command whose output shows the state.
 
-Do not restate autonomy, blocked-handling, fan-out, or evidence-before-done -- every adapter
+Do not restate autonomy, blocked-handling, fan-out, evidence-before-done, or host-memory discipline -- every adapter
 already carries them as a standing block (`docs/reference/goals.md` explains why). Add a grant
 only when this goal needs MORE than that (rare), as one more clause, not a restatement.
 

@@ -446,12 +446,14 @@ def test_sync_journals_the_fast_forward_advance(cli, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "consume_methodology_reexec_token", lambda: None)
     monkeypatch.setattr(cli, "create_methodology_reexec_token", lambda head: "tok")
     monkeypatch.setattr(cli, "verify_upstream_trust", lambda head: (True, ""))
-    monkeypatch.setattr(cli, "methodology_release_upstream", lambda channel="stable": None)
+    monkeypatch.setattr(cli, "methodology_release_upstream", lambda channel="stable": ("origin", "main", "origin/main"))
     heads = iter(["1" * 40, "2" * 40])  # old_head, then new_head after the ff
 
     def _fake_run_git(_repo, args):
         if args == ["rev-parse", "HEAD"]:
             return next(heads)
+        if args == ["rev-parse", "origin/main"]:
+            return "2" * 40
         if args == ["rev-parse", "--is-inside-work-tree"]:
             return "true"
         if args == ["branch", "--show-current"]:

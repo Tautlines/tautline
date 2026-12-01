@@ -127,8 +127,8 @@ def test_every_locally_routed_job_asserts_runner_identity():
 def test_locally_routed_jobs_cover_every_expected_workflow():
     """A guard that silently stopped covering a workflow would look identical to a passing one.
 
-    `renderer-ci` and `npm-audit` joined on operator instruction 2026-08-02 ("no more billed hosted
-    runs"), superseding the earlier recommendation to leave them hosted because there was no bill
+    `renderer-ci` and `npm-audit` joined on operator instruction 2026-08-02 (no run billed on hosted
+    runners), superseding the earlier recommendation to leave them hosted because there was no bill
     worth saving. They are the last two workflows that actually billed on this repo.
 
     Still deliberately ABSENT, and each for its own reason:

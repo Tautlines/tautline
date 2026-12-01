@@ -19,7 +19,7 @@ answer should reach the agent that needs it. Measure these features by the effor
 - Collect operator questions and persist answers until consumed. Resume through a short
   handoff when useful.
 - Use the project's tests and CI for verification. Before merge, get one fresh-context adversarial
-  self-review, then one review from a different model family. Keep both passes bounded.
+  self-review and one review from a different model family. Both may run in parallel; keep them bounded.
 
 ## Current boundaries
 

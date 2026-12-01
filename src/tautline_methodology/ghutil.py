@@ -1006,6 +1006,45 @@ def github_cache_read(args: list[str], max_age: int | None = None) -> tuple[obje
     return raw.get("payload"), raw
 
 
+def _ensure_private_dir(root: Path) -> None:
+    """Create the cache or telemetry directory owner-only, and tighten one an older version made.
+
+    The files inside hold issue, pull request and board text from private repositories, so the
+    directory must not be listable by other local users. Only a directory this user owns is
+    re-permissioned: a shared directory somebody else owns is left exactly as found.
+    """
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        info = root.stat()
+        if info.st_uid == os.geteuid() and info.st_mode & 0o077:
+            root.chmod(0o700)
+    except OSError:
+        pass
+
+
+def _write_private_text_atomic(path: Path, content: str) -> None:
+    """Atomic write that always leaves the file 0600, even when it replaces an older 0644 one.
+
+    `util.write_text_atomic` keeps an existing file's mode and gives a new file 0644, which is the
+    wrong default for private repository content. `mkstemp` creates at 0600 from the first byte.
+    """
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        tmp.chmod(0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def github_cache_write(args: list[str], payload: object) -> None:
     # The read resolves its TTL per-args, so the write must too: gating on the GENERIC TTL left a
     # disabled generic cache refusing to populate a schema whose read claims 24h, while any
@@ -1014,14 +1053,14 @@ def github_cache_write(args: list[str], payload: object) -> None:
         return
     root = github_cache_root()
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(root)
     except OSError as exc:
         print(f"github_cache_write_unavailable_warn: {root}: {exc}; continuing without cache write", file=sys.stderr)
         return
     record = {"stored_at": time.time(), "args": args, "payload": payload}
     path = github_cache_path(args)
     try:
-        write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+        _write_private_text_atomic(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     except OSError as exc:
         print(f"github_cache_write_unavailable_warn: {path}: {exc}; continuing without cache write", file=sys.stderr)
 
@@ -1048,7 +1087,7 @@ def github_record_provider_call(
 ) -> None:
     root = github_provider_state_root()
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(root)
         record = {
             "at": datetime.now(timezone.utc).isoformat(),
             "operation": operation,
@@ -1068,7 +1107,13 @@ def github_record_provider_call(
             record["safeNextPoll"] = safe_next_poll
         if error:
             record["error"] = error[:500]
-        with github_telemetry_path().open("a", encoding="utf-8") as fh:
+        fd = os.open(github_telemetry_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            try:
+                if os.fstat(fh.fileno()).st_mode & 0o077:
+                    os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
             fh.write(json.dumps(record, sort_keys=True) + "\n")
     except OSError:
         pass
@@ -1930,7 +1975,6 @@ def github_shared_identity_warnings(now: float | None = None) -> list[str]:
                 f"github_identity_shared_warn: login={login} on {host} is held by {len(lanes)} "
                 f"lanes active on {upstream} on this machine ({listed}); concurrent lanes on one "
                 "upstream need separate GitHub identities (per-lane GH_TOKEN bot PAT or GitHub "
-                "App installation token) - see "
-                "docs/reference/operations/per-lane-github-identity.md"
+                "App installation token) - see docs/builder-lanes.md"
             )
     return warnings

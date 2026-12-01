@@ -41,3 +41,19 @@ def test_public_contract_manifest_matches_a_fresh_regeneration(cli):
     # The catch-all: every OTHER section (adapterKeys, generatedFiles, skills, policyModules,
     # semverPolicy, schema, version) can drift the same way and this is what would catch it.
     assert committed == fresh
+
+
+def test_the_manifest_lists_no_methodology_file_the_export_holds_back(cli):
+    """The manifest describes the public contract, and the development tree and the public tree
+    must regenerate the same one: a file the export leaves out (the design standards, held back on
+    2026-12-01) is not part of it."""
+    committed = json.loads(cli.PUBLIC_CONTRACT_MANIFEST.read_text(encoding="utf-8"))
+    listed = {module["path"] for module in committed["policyModules"]}
+    on_disk = {
+        path.relative_to(cli.REPO_ROOT).as_posix()
+        for path in (cli.REPO_ROOT / "methodology").rglob("*")
+        if path.is_file() and not path.name.startswith(".")
+    }
+    held_back = {rel for rel in on_disk if not cli.public_release_export_path_included(Path(rel))}
+    assert not listed & held_back, sorted(listed & held_back)
+    assert listed == on_disk - held_back, sorted(listed ^ (on_disk - held_back))

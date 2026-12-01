@@ -1,11 +1,15 @@
 usage: tautline install-cli [-h] [--bin-dir BIN_DIR] [--config-env CONFIG_ENV]
-                            [--dry-run]
+                            [--channel {experimental,stable}] [--dry-run]
                             [--update-policy {signed,pinned,warn,unverified}]
 
 options:
   -h, --help            show this help message and exit
   --bin-dir BIN_DIR
   --config-env CONFIG_ENV
+  --channel {experimental,stable}
+                        Persist the automatic update channel (stable tracks
+                        main; experimental tracks experimental). Default: keep
+                        configured channel, otherwise stable.
   --dry-run             Print planned actions without changing anything.
   --update-policy {signed,pinned,warn,unverified}
                         Auto-update trust policy written to methodology.env.

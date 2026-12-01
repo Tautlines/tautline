@@ -65,9 +65,11 @@ def _run(root: Path, args: list[str], deadline: float, *, data: bytes | None = N
             stdout, stderr = child.communicate(data, timeout=remaining)
         except subprocess.TimeoutExpired as exc:
             # Killing the whole group also closes pipes held by an SSH/credential helper child.
+            # A group that is already gone is not an error (macOS answers EPERM, not ESRCH, when
+            # only zombies are left); without this the timeout was reported as "could not start".
             try:
                 os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 child.communicate(timeout=0.2)

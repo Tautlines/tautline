@@ -1,9 +1,15 @@
 # Data Contract: `GoalReview`
 
 The renderer kit consumes exactly one object, `GoalReview` (defined as a Zod
-schema in `renderer-kit/src/data/schema.ts`). The capability's job, per project,
-is to **produce a valid `GoalReview` JSON from the project's run-state and goal
+schema in `renderer-kit/src/data/schema.ts`). The job, per project, is to
+**produce a valid `GoalReview` JSON from the project's run-state and goal
 artifact**, then render it. This document is the bridge.
+
+**Status.** Composing the JSON and rendering it are manual steps: the kit is a standalone Remotion
+project (see `renderer-kit/README.md`). The `tautline` CLI has no command that validates a record,
+generates a page, renders a video, uploads media or publishes a recap, and nothing reads the
+adapter's `iterationReview` block except its own validation. Where this document names hosting or
+delivery, it describes what a record's fields are for, not a feature that runs.
 
 ## The shape
 
@@ -22,10 +28,10 @@ GoalReview = {
   highlight: {            // the hero — the user-facing capability this enables
     heading: string,      // one plain-language line: what users can now do
     items: string[],      // 1–5 short, non-technical value points
-    image?: string,       // optional hero screenshot; CloudFront URL in production
+    image?: string,       // optional hero screenshot; a hosted URL or a file in the kit's public/
   },
   usage?: {               // OPTIONAL "see it in action" scene — prefer real media
-    src: string,          // screenshot/clip; CloudFront URL in production; .mp4/.webm/.mov = video
+    src: string,          // screenshot/clip; a hosted URL; .mp4/.webm/.mov = video
     caption?: string,     // plain-language: what the user is doing/seeing
   }[],                    // up to 4; omit to skip the scene entirely
   quality: {              // brief, PLAIN-LANGUAGE trust signals (not jargon)
@@ -41,13 +47,13 @@ GoalReview = {
   nextWhy: string,        // why these are next / why deferred
   outro: { headline: string, subhead: string },
 
-  // ── PAGE-ONLY fields (ignored by the video; used by the /iteration-review
-  //    release-notes page). This is the "one record → two outputs" seam. ──
+  // ── PAGE-ONLY fields (ignored by the video; used by the release-notes page
+  //    template). This is the "one record → two outputs" seam. ──
   date?: string,          // ISO date completed
   status?: string,        // "Completed"
-  videoUrl?: string,      // page <video> src — CloudFront URL in production
-  posterUrl?: string,     // page <video> poster image src — CloudFront URL in production; if omitted, the page generator creates a built-in SVG poster
-  musicUrl?: string,      // optional adapter-approved music URL/local public asset for recap video
+  videoUrl?: string,      // page <video> src — the hosted URL of the rendered video
+  posterUrl?: string,     // page <video> poster image src — a hosted URL
+  musicUrl?: string,      // optional music URL/local public asset for the recap video
   musicCredit?: string,   // optional credit for the chosen track
   musicVolume?: number,   // optional 0..1 volume; defaults low for background music
   links?: { label: string, url: string }[], // customer-accessible links only; repo/PR links belong in technical.prs
@@ -69,39 +75,32 @@ Examples:
 The same `GoalReview` drives both deliverables:
 - **The video** (the renderer kit) uses the non-technical fields and ignores
   `technical`/`videoUrl`/etc.
-- **The `/iteration-review` page** uses everything: the non-technical sections
-  *plus* the `technical` block (in a collapsible "under the hood" section) and
-  the embedded video at `videoUrl`.
+- **The page** (`release-notes-page/template.html`, written by hand from the
+  record) uses everything: the non-technical sections *plus* the `technical`
+  block (in a collapsible "under the hood" section) and the embedded video at
+  `videoUrl`.
 
-`outputs.video: false` disables rendering the recap video; it does not make
-media hosting unnecessary. A page-only review may be strictly text-only, but
-any page record that uses `videoUrl`, `posterUrl`, `highlight.image`, or
-`usage[].src` must point at adapter-approved hosting such as S3 + CloudFront in
-production. Generated screenshots, posters, clips, and videos are never git
+A page-only review may be strictly text-only. Any record that uses `videoUrl`,
+`posterUrl`, `highlight.image`, or `usage[].src` points at media you host
+yourself. Generated screenshots, posters, clips, and videos are never git
 artifacts.
 
-If `videoUrl` is present and `posterUrl` is omitted, `generate-iteration-review-page`
-adds a built-in SVG poster directly to the video element so the embedded recap
-is inviting instead of blank. A hosted `posterUrl` is still preferred when the
-project has a real branded thumbnail or captured poster frame.
-
-When `outputs.video` is true, a recap video should not be silent by default.
-Use `musicUrl` only for adapter-approved/licensed music, local renderer-kit
-assets deliberately provided by the project, or the renderer built-in token
-`builtin:minervit-midnight-pulse`. Keep `musicVolume` low enough that the
+A recap video should not be silent by default. Use `musicUrl` only for
+licensed music, local renderer-kit assets deliberately provided by the
+project, or the renderer built-in token `builtin:minervit-midnight-pulse`. Keep `musicVolume` low enough that the
 visuals and plain-language story remain primary. Do not fetch random audio or
 commit generated music/video binaries to git.
 
 `technical` is the one place technical language is expected — it is optional,
-visually separated, collapsed by default on the generated page, and never
+visually separated, collapsed by default on the page, and never
 appears in the video or the page's non-technical sections. Source it from the
 goal artifact + `GOAL_RUN.json` (PRs, tests, type/review evidence, the concrete
-changes). The page prototype proving this shape lives in `release-notes-page/`
-(open `iteration-review.html`).
+changes). The page template proving this shape lives in `release-notes-page/`
+(open `template.html`).
 
 ## Source → field mapping
 
-Inputs available in every subscribing lane:
+Inputs, where your project keeps them:
 
 - `.ai-work/GOAL_RUN.json` (`schema: minervit-goal-run/v1`) — goal-level run-state.
 - `.ai-work/MILESTONE_RUN.json` (`schema: minervit-milestone-run/v1`) — milestone-level.
@@ -178,55 +177,34 @@ status dump.
 2. **Evidence only.** Every number/claim must trace to run-state or the artifact.
    No invented metrics, no rounding up. Omit a `quality` line rather than fake it.
 3. **Respect the adapter's role vocabulary.** Honor
-   `behaviorSpecs.roleVocabulary` (`allowed` / `forbidden`) in all on-screen copy.
+   `behaviorSpecs.roleVocabulary` (`allowed` / `forbidden`) in all on-screen copy,
+   if your adapter sets one.
    (E.g. an adapter may forbid "stakeholder/stakeholders" in product text — use
    `customer` / `owner` / `staff` even though the *audience* is stakeholders.)
-4. **Keep strings short.** Hard validation rejects long or technical
-   customer-facing copy. Current limits: `goalTitle` ≤ 86 chars, `why` ≤ 520,
+4. **Keep strings short.** The kit's schema rejects longer copy. Current limits: `goalTitle` ≤ 86 chars, `why` ≤ 520,
    `milestones[].title` ≤ 120, `highlight.heading` ≤ 90,
    `highlight.items[]` ≤ 150, `quality.*` ≤ 140, `next[].title` ≤ 86,
    `next[].blurb` ≤ 220, `nextWhy` ≤ 360, `outro.headline` ≤ 90, and
    `outro.subhead` ≤ 190. Prefer shorter than the maximum.
 5. **Validate before render.** The produced JSON MUST pass
-   `GoalReviewSchema.parse(...)` and `minervit-methodology
-   validate-iteration-review`. The CLI validator also rejects technical/process
-   jargon in customer-facing fields. Fix and re-validate on failure; never
-   render unvalidated content.
+   `GoalReviewSchema.parse(...)`; the render validates `--props` against the same schema.
+   Check jargon in customer-facing fields yourself, because no CLI validator does. Fix and
+   re-validate on failure; never render unvalidated content.
 
-## Producing the JSON (agent-composed, validated)
+## Producing the JSON (composed by hand or by an agent)
 
-The chosen flow is: an agent (Claude, via the `/iteration-review` skill) reads the
-run-state + goal artifact (+ existing `delivery-summary`), composes the
-`GoalReview` honoring the guardrails above, writes it to
-`<recordDir>/<goal-id>/goal-review.json`, validates it against the schema, and
-runs `generate-iteration-review-page --write`. That generator writes
-adapter-approved defaults such as `musicUrl` and `musicVolume` into the record
-when the project adapter provides them and the record omitted them. The agent
-then invokes the renderer with `--props` when video is enabled, uploads the
-generated media, updates the record with `videoUrl` and, when available, a
-hosted `posterUrl`, validates again, and regenerates
-`<recordDir>/<goal-id>/index.html`. If no custom `posterUrl` exists, the page
-generator supplies a built-in SVG poster automatically. The deterministic parts of
-the mapping table can be pre-filled mechanically; the `why`,
-`highlight.heading`, `nextWhy`, and `outro` are the agent's narrative judgment.
+Read the run-state and goal artifact (and any plain-English delivery summary you
+already have), compose the `GoalReview` honoring the guardrails above, and save it as
+a JSON file. Check it against the schema, then render with `--props` as
+`renderer-kit/README.md` shows. If the recap is to appear on a page, copy
+`release-notes-page/template.html` and edit it by hand to follow the record. The
+deterministic parts of the mapping table can be pre-filled mechanically; the `why`,
+`highlight.heading`, `nextWhy`, and `outro` are narrative judgment.
 
 ## Publishing and stakeholder delivery
 
-After the review PR is merged, publish from the merged mainline checkout:
-
-```bash
-tautline publish-iteration-review --target . --record docs/iteration-reviews/<goal-id>/goal-review.json
-```
-
-`publish-iteration-review` uploads both `goal-review.json` and `index.html` to
-the adapter's S3/CloudFront path and, when `iterationReview.delivery.enabled` is
-true, posts the CloudFront page URL to the configured Google Chat webhook. The
-Chat message links to the public/stakeholder-facing S3/CloudFront page, not to
-GitHub, because stakeholders may not have repository access.
-
-When adapter `iterationReview.outputs.video` is true, adapter-aware validation
-and publish require `videoUrl` to point at the adapter's hosted S3/CloudFront
-base URL. Missing recap video is not a publishable partial stakeholder update.
-When adapter delivery is enabled, skipping Google Chat requires an explicit
-operator approval token. Full completed-goal close-out should pass
-`iteration-review-delivery-check`.
+Not provided. The current CLI has no command that uploads a record, a page or
+media, and none that posts a link to a chat space. The adapter accepts an
+`iterationReview` block (including `hosting` and `delivery` keys) and validates
+its shape, but nothing acts on it. Where the rendered video, the page and the
+record are hosted, and who is told, is up to your project.

@@ -15,8 +15,9 @@ running example throughout is the fictional `example-saas` adapter. The CLI is i
 
 - **You are responsible for what the agent does.** The framework orchestrates an AI agent
   (e.g. Claude, Codex) that reads, writes, and executes code in your repositories, installs a
-  launcher and git hooks, and can push branches and update boards. You own the outcomes of
-  those actions — review them as you would any change to your systems.
+  command shim and a git hook in its own framework checkout, and can push branches and update
+  boards. You own the outcomes of those actions — review them as you would any change to your
+  systems.
 - **You are responsible for model spend.** The tool calls whatever agent and model runtime
   *you* configure under *your* account and API keys. It does not cap or meter usage; token and
   compute costs are billed to you by your provider. Enforcement rigor is intended to be
@@ -27,16 +28,15 @@ running example throughout is the fictional `example-saas` adapter. The CLI is i
 
 ## 2. `--dangerously-skip-permissions` is an expert opt-in
 
-The generated launcher can be installed to pass `--dangerously-skip-permissions` to the agent,
-which **disables the agent's interactive permission prompts**. This is **not the default** and
-is **not** the recommended mode.
+Tautline no longer generates a launcher, and no Tautline command passes
+`--dangerously-skip-permissions` to your agent for you. If you start your agent with that flag
+yourself, it **disables the agent's interactive permission prompts**. It is **not** the
+recommended mode.
 
-- Enable it only on a machine and against a checkout you fully trust, with deliberate intent
-  (`install-claude-launcher --dangerously-skip-permissions`).
+- Use it only on a machine and against a checkout you fully trust, with deliberate intent.
 - Combined with auto-update (below), skipping permissions widens the blast radius of any
-  upstream compromise, so `install-claude-launcher` refuses to bake the flag in while the
-  update policy is unverified — the upstream must be pinned or signed first. See `SECURITY.md`
-  for the full risk model.
+  upstream compromise, and Tautline does not check the update policy before you do it. Set the
+  update policy to `pinned` or `signed` first. See `SECURITY.md` for the full risk model.
 
 ## 3. Auto-update trust model
 
@@ -47,17 +47,16 @@ code as your user**.
 - Consumption is the live git working tree of a checkout you control. `install-cli` pins the
   update source by default: it records the commit you installed from and refuses to re-execute
   any other upstream head. Even so, **only enable auto-update against an upstream you fully
-  control**. You can advance the pin (`update-repin`) or skip the update path operationally.
+  control**. You can advance the pin by adding the reviewed commit to the pins allowlist
+  (`SECURITY.md` names the file and the environment variable) or skip the update path
+  operationally.
 - The trust model is to run updated code only when it comes from a **verified upstream** — a
   config-pinned commit or tag (`--update-policy pinned`, the install default) or a valid
   signature from a trusted key (`--update-policy signed`) — and to **fail closed** otherwise.
-  `install-claude-launcher` refuses `--dangerously-skip-permissions` unless one of those two
-  policies is in effect.
 - `signed` applies to an upstream **you** control and sign. The canonical `tautlines/tautline`
   upstream does not sign its commits today, so a `signed` policy pointed at it refuses every
-  update — it fails closed, but nothing you can do upstream will unblock it. Signing the
-  canonical upstream is a roadmap item; `pinned`, the install default, is the working lever
-  against it.
+  update — it fails closed, but nothing you can do upstream will unblock it. `pinned`, the
+  install default, is the working lever against it.
 
 See `SECURITY.md` ("Auto-Update Safety") for the authoritative statement.
 

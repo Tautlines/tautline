@@ -225,6 +225,24 @@ def test_scheduled_smoke_builds_the_integration_branch_not_the_default_branch() 
     )
 
 
+def test_scheduled_smoke_and_matrix_check_out_one_tree_and_only_redirect_where_the_branch_exists() -> None:
+    """Both jobs feed one verdict, so they test one tree. And the public repository carries
+    `main` alone: asking it for `experimental` failed the checkout on every scheduled run, so the
+    redirect applies in the development repository only and anywhere else the run tests the
+    commit it was dispatched for."""
+    jobs = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    refs = {}
+    for job_id in ("python", SMOKE_JOB_ID):
+        checkout = next(
+            step for step in jobs[job_id]["steps"] if "actions/checkout" in str(step.get("uses", ""))
+        )
+        refs[job_id] = str((checkout.get("with") or {}).get("ref", ""))
+    assert refs["python"] == refs[SMOKE_JOB_ID], refs
+    for ref in refs.values():
+        assert "github.repository == 'Tautlines/tautline-dev'" in ref, ref
+        assert ref.rstrip(" }").endswith("github.sha"), ref
+
+
 def test_smoke_job_is_not_soft_gated() -> None:
     """A green-but-skippable job is not a gate (half of PP-R1-P1-2).
 

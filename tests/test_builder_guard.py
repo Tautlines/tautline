@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -35,6 +36,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CLI_PATH = REPO_ROOT / "bin" / "tautline"
 
 HOOKS_JSON = REPO_ROOT / "plugins" / "tautline-core" / "hooks" / "hooks.json"
+
+#: The one dispatch these tests treat as admitted. The framework ships the table empty and an
+#: organisation's own entries come from a file the public export never carries
+#: (tests/test_builder_guard_operator_rules.py), so the tests swap in an example and name no real
+#: repository.
+EXAMPLE_DISPATCH = MappingProxyType(
+    {"example-org/storefront": frozenset({"nightly-diagnostics.yml"})}
+)
+
+
+@pytest.fixture(autouse=True)
+def _example_dispatch_allowance(monkeypatch):
+    monkeypatch.setattr(bg, "ALLOWED_GH_WORKFLOW_DISPATCH", EXAMPLE_DISPATCH)
+    monkeypatch.setattr(bg, "BUILTIN_PROTECTED_RELEASES", MappingProxyType({}))
 
 LEAN_ADAPTER = {
     "schemaVersion": "lean-1",
@@ -125,11 +140,12 @@ DENIED_FOR_BUILDERS = [
     "gh pr create --fill -l blocked",
     "gh pr create --fill -p Roadmap",
     "gh pr edit 3 -m v2",
-    # `gh run` is how a lane READS its own CI. Deleting a run takes the logs a human was about to
-    # look at; cancelling and re-running act on CI somebody is waiting on.
+    # `gh run` is how a lane READS its own CI, and re-runs its FAILED jobs. Deleting a run takes the
+    # logs a human was about to look at; cancelling acts on CI somebody is waiting on; a full
+    # re-run spends CI on jobs that already passed.
     "gh run delete 123",
     "gh run cancel 123",
-    "gh run rerun 123 --failed",
+    "gh run rerun 123",
     # Five shapes that put the SUBCOMMAND somewhere the head-token read could not see it. Each is
     # a different mechanism, which is why they are enumerated rather than generalised:
     #   * `xargs` appends the subcommand from stdin, leaving a bare `gh` -- which used to take the
@@ -148,11 +164,55 @@ DENIED_FOR_BUILDERS = [
     "find . -type f -execdir gh issue close 1 \\;",
     "printf 'gh issue create\\n' | sh",
     "echo 'gh issue create' | bash",
+    # One-letter flags CLUSTER, the way gh's flag parser (pflag) reads them: `-iXDELETE` is
+    # `--include --method DELETE` and `-ifref=x` is `--include --raw-field ref=x`, and a field
+    # makes gh send a POST. The first reader only knew a token that STARTED with -X, -f or -F.
+    "gh api -iXDELETE repos/o/r/branches/main/protection",
+    "gh api -iXPUT repos/o/r/pulls/5/merge",
+    "gh api -iX DELETE repos/o/r/pulls/5",
+    "gh api repos/o/r/actions/workflows/release.yml/dispatches -ifref=main",
+    "gh api repos/o/r/actions/runs/1/pending_deployments -iFstate=approved",
+    "gh -iXDELETE api repos/o/r/pulls/5",
+    # A letter `gh api` does not have is a shape the guard has not understood.
+    "gh api -iz repos/o/r/pulls/5",
+    # The same clusters on `gh pr create`: `-dp Roadmap` is `--draft --project Roadmap`.
+    "gh pr create -dp Roadmap --title x --body y",
+    "gh pr create -fl bug",
+    "gh pr create -dmv1.0 --title x",
+    "gh pr create -wfp Roadmap",
+    # A shell's option cluster that carries `-c`, and options between `-c` and its command string.
+    "bash -ec 'gh issue create --title x'",
+    "bash -xc 'gh issue create'",
+    "sh -euc 'gh issue create'",
+    "bash -lxc 'gh issue create'",
+    "bash -c -- 'gh issue create'",
+    "bash -c -e 'gh issue create'",
+    "bash -oc pipefail 'gh issue create'",
+    "bash -c -O extglob 'gh issue create'",
+    # A wrapper's BOOLEAN flag takes no value, so the next word is the command word. One shared
+    # table once read `-i` the way xargs reads `-I` for every wrapper, and swallowed the `gh`.
+    "caffeinate -i gh issue create --title x",
+    "caffeinate -s gh issue create --title x",
+    "sudo -n gh issue create --title x",
+    "sudo -i gh issue create",
+    "sudo -s gh issue create",
+    "env -i gh issue create --title x",
+    "env -i gh project item-edit --id x",
+    "env - gh issue create",
+    "env -u X -i gh issue create",
+    "env -i curl -H 'Authorization: x' https://api.github.com/x",
+    "xargs -i gh issue create",
+    "xargs --replace gh issue create",
+    "time -o times.txt gh issue create",
+    "sudo -u deploy gh issue create",
+    "timeout -s KILL 5 gh issue create",
 ]
 
 ALLOWED_FOR_BUILDERS = [
     "gh workflow list",
     "gh workflow view ci.yml",
+    # Operator decision 2026-11-04: the nightly AI presses the diagnostics dispatch button.
+    "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref main",
     "gh pr create --fill",
     "gh pr view 12 --json state",
     "gh run list",
@@ -192,6 +252,9 @@ ALLOWED_FOR_BUILDERS = [
     "gh run view 123 --log-failed",
     "gh run watch 123",
     "gh run download 123 --name coverage",
+    # Operator decision 2026-10-01: a lane may re-run the FAILED jobs of its own CI run.
+    "gh run rerun 123 --failed",
+    "gh run rerun 123 --failed -R o/r",
     # The same five mechanisms carrying ordinary work. Each one is a recursion, so each one is a
     # place a careless implementation would start denying a lane's own tooling.
     "git ls-files | xargs wc -l",
@@ -202,6 +265,18 @@ ALLOWED_FOR_BUILDERS = [
     "echo 'ls -la' | bash",
     # `||` is a logical OR, not a pipe: the left-hand text is never fed to the right-hand command.
     "echo 'gh issue create' || sh",
+    # Clusters the guard reads all the way through and finds harmless: `-iq.x` is `--include
+    # --jq .x`, `-dtplan` is `--draft --title plan`, and a body that starts with a dash is a value.
+    "gh api -iq.x repos/o/r/pulls/3",
+    "gh api -i repos/o/r/pulls/3",
+    "gh api repos/o/r/pulls -iH 'Accept: application/json'",
+    "gh pr create -dtplan --body y",
+    "gh pr create --fill --body '- fixed the parser'",
+    "bash -ec 'gh pr view 1'",
+    "bash -c -- 'git status'",
+    "caffeinate -i gh pr view 1",
+    "env -i PATH=/usr/bin gh pr list",
+    "sudo -n git status",
 ]
 
 
@@ -241,6 +316,42 @@ def test_the_lane_role_file_activates_the_builder_role(tmp_path):
     (tmp_path / ".ai-work").mkdir()
     (tmp_path / ".ai-work" / "lane-role").write_text("builder\n", encoding="utf-8")
     assert builder_role_active(tmp_path, {}) is True
+
+
+def _marked_checkout(root: Path) -> Path:
+    """A checkout marked builder the way `tautline lane-role builder` marks it: once, at the top."""
+    (root / ".git").mkdir(parents=True)
+    (root / ".ai-work").mkdir()
+    (root / ".ai-work" / "lane-role").write_text("builder\n", encoding="utf-8")
+    (root / "src" / "pkg").mkdir(parents=True)
+    return root
+
+
+def test_the_lane_role_file_is_found_from_a_subdirectory_of_the_checkout(tmp_path):
+    """The marker is written once, at the checkout root, and a session keeps its directory after
+    a plain `cd src`. Reading only `<cwd>/.ai-work/lane-role` turned the guard off from there."""
+    from tautline_methodology.builder import builder_role_active
+
+    lane = _marked_checkout(tmp_path / "lane")
+    assert builder_role_active(lane / "src", {}) is True
+    assert builder_role_active(lane / "src" / "pkg", {}) is True
+
+
+def test_the_lane_role_search_stops_at_the_top_of_the_checkout(tmp_path):
+    """A separate checkout nested inside a marked one is its own lane, and still human."""
+    from tautline_methodology.builder import builder_role_active
+
+    lane = _marked_checkout(tmp_path / "lane")
+    nested = lane / "vendor" / "other"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "src").mkdir()
+    assert builder_role_active(nested, {}) is False
+    assert builder_role_active(nested / "src", {}) is False
+    # ...and an unmarked checkout stays human, from its top and from below it.
+    plain = tmp_path / "plain"
+    (plain / ".git").mkdir(parents=True)
+    (plain / "src").mkdir()
+    assert builder_role_active(plain / "src", {}) is False
 
 
 # --------------------------------------------------------------------------- the builder predicate
@@ -392,12 +503,211 @@ def test_gh_pr_keeps_its_work_and_loses_the_flags_that_reach_the_board():
 def test_gh_run_is_the_read_half_of_ci_and_not_the_half_that_deletes_it():
     """`gh run delete` removes a run AND its logs -- the evidence a human was about to read, and
     the one kind of deletion nobody notices until they go looking. `cancel` stops a run somebody
-    is waiting on, and `rerun` can mask a red run by rolling the dice again."""
+    is waiting on. `rerun` is the subject of its own test below."""
     assert bg.ALLOWED_GH_RUN_ACTIONS == frozenset({"list", "view", "watch", "download"})
     for command in ("gh run list", "gh run view 1", "gh run watch 1", "gh run download 1"):
         assert bg.decide(command, builder=True).allowed, command
     for command in ("gh run delete 1", "gh run cancel 1", "gh run rerun 1", "gh run"):
         assert not bg.decide(command, builder=True).allowed, command
+
+
+def test_gh_run_rerun_is_allowed_for_the_failed_jobs_and_for_nothing_broader():
+    """Operator decision 2026-10-01: a builder lane may re-run the FAILED jobs of a run.
+
+    `--failed` is the line because it only ever touches jobs that are already red: it cannot spend
+    CI on a job that passed. A bare `gh run rerun` re-runs every job, and `--job <id>` re-runs
+    whichever job it names -- a passing one included, which the guard cannot tell apart without a
+    network read -- so both stay denied. The flag is read the way `gh`'s parser (pflag) reads it:
+    the LAST `--failed[=bool]` wins, a value-taking flag swallows the next token even when it looks
+    like a flag, and nothing after `--` is a flag at all.
+    """
+    for command in (
+        "gh run rerun 123 --failed",
+        "gh run rerun 123 --failed -R o/r",
+        "gh run rerun --failed 123",
+        "gh run rerun 123 -R o/r --failed",
+        "gh run rerun 123 --repo=o/r --failed",
+        "gh run rerun 123 -Ro/r --failed",
+        "gh run rerun 123 --failed=true",
+        "gh run rerun 123 --failed=1",
+        "gh run rerun 123 --failed --debug",
+        "gh run rerun 123 --failed -d",
+        "gh -R o/r run rerun 123 --failed",
+        "gh --repo o/r run rerun 123 --failed",
+        "gh --repo=o/r run rerun 123 --failed",
+        "gh run -R o/r rerun 123 --failed",
+    ):
+        assert bg.decide(command, builder=True).allowed, command
+    for command in (
+        # The dice-rolling case: every job, the passing ones included.
+        "gh run rerun 123",
+        "gh run rerun 123 -R o/r",
+        # `--job` names a job, and the named job may well be green.
+        "gh run rerun 123 --job 456",
+        "gh run rerun 123 --failed --job 456",
+        "gh run rerun 123 --failed -j 456",
+        "gh run rerun 123 --failed --job=456",
+        # `--failed` switched back off, or never reaching the flag parser as a flag.
+        "gh run rerun 123 --failed=false",
+        "gh run rerun 123 --failed --failed=false",
+        "gh run rerun 123 -- --failed",
+        "gh run rerun 123 -R --failed",
+        "gh run rerun 123 --repo --failed",
+        # A flag this rule has not read is an argument shape it has not understood.
+        "gh run rerun 123 --failed --unknown",
+        "gh run rerun 123 --failed -x",
+        "gh run rerun 123 --failed --help",
+        # A flag between `run` and the action is a value-taking flag to cobra's router, so it hides
+        # the token after it: here the action `gh` runs is `cancel`, not `rerun`.
+        "gh run -d rerun cancel 123 --failed",
+        # A flag in front of `run` is not discarded by `gh`: cobra routes past it and then hands it
+        # to the rerun command's own flag parser, so `--job` there still selects a job.
+        "gh --job=456 run rerun 123 --failed",
+        "gh -j456 run rerun 123 --failed",
+        "gh -j 456 run rerun 123 --failed",
+        "gh --failed=false run rerun 123",
+        "gh -d run rerun 123 --failed",
+        "gh -- run rerun 123 --failed",
+        # Shell expansion turns one word into several flags (adversarial review, 2026-11-04).
+        "gh run rerun 7 --failed {--job=9,}",
+        "gh run rerun 7 --failed --job*",
+        "gh run rerun $RUN --failed",
+        # The other actions that act on CI rather than read it.
+        "gh run cancel 123",
+        "gh run delete 123",
+        "gh run cancel 123 --failed",
+    ):
+        assert not bg.decide(command, builder=True).allowed, command
+        assert bg.decide(command, builder=False).allowed, command
+
+
+def test_gh_workflow_run_is_allowed_for_the_named_diagnostics_dispatch_and_nothing_broader():
+    """Operator decision 2026-11-04, for one product: an AI presses its diagnostics' dispatch button
+    nightly and owns the run, so a builder lane may dispatch exactly that workflow of exactly that
+    repository -- named with `-R` on the command, never inferred from the checkout -- with a ref
+    and literal inputs. Every other dispatch, and `enable`/`disable`, stays denied. The flags are
+    read the way pflag reads them: a value-taking flag swallows the next token, the last `-R` wins
+    (so every `-R` must agree), nothing after `--` is a flag, and `-F key=@file` reads a file.
+    """
+    for command in (
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref main",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref fix/nightly-diagnostics-20261105"
+        " -f groups=cucumber-checkout-seeded,cucumber-golive-stepdefs-seeded",
+        "gh workflow run nightly-diagnostics.yml --repo example-org/storefront -r main",
+        "gh workflow run nightly-diagnostics.yml --repo=example-org/storefront --ref=main",
+        "gh workflow run nightly-diagnostics.yml -Rexample-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R=example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R github.com/example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R Example-Org/Storefront",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --raw-field groups=a,b",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -F groups=a",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -fgroups=a",
+        "gh workflow run -R example-org/storefront nightly-diagnostics.yml",
+        "gh -R example-org/storefront workflow run nightly-diagnostics.yml",
+        "gh workflow -R example-org/storefront run nightly-diagnostics.yml",
+        "gh workflow run -R example-org/storefront -- nightly-diagnostics.yml",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref refs/heads/main",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref work/red-checkout-20261104",
+    ):
+        assert bg.decide(command, builder=True).allowed, command
+    for command in (
+        # Any other workflow, or the right one spelled some other way.
+        "gh workflow run deploy.yml -R example-org/storefront",
+        "gh workflow run promote-storefront.yml -R example-org/storefront",
+        "gh workflow run nightly-diagnostics -R example-org/storefront",
+        "gh workflow run .github/workflows/nightly-diagnostics.yml -R example-org/storefront",
+        "gh workflow run Nightly-Diagnostics.yml -R example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml deploy.yml -R example-org/storefront",
+        "gh workflow run -R example-org/storefront",
+        # The repository must be named on the command, and be the allowed one, every time.
+        "gh workflow run nightly-diagnostics.yml",
+        "gh workflow run nightly-diagnostics.yml --ref main",
+        "gh workflow run nightly-diagnostics.yml -R other-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -R example-org/other",
+        "gh workflow run nightly-diagnostics.yml -R evil.example/example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R example-org",
+        "gh workflow run nightly-diagnostics.yml -R",
+        # `-R` swallows the next token, so the workflow here is the repository's value.
+        "gh workflow run -R nightly-diagnostics.yml example-org/storefront",
+        # Inputs from a place the guard never sees.
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --json",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -F groups=@list.txt",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -f groups",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -f =x",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref $REF",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -f groups=$(cat ids)",
+        "gh workflow run $WF -R example-org/storefront",
+        "echo --ref | xargs gh workflow run nightly-diagnostics.yml -R example-org/storefront",
+        # A flag this rule has not read is an argument shape it has not understood.
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --yes",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -h",
+        # Shell expansion the guard does not perform turns one word into several flags
+        # (adversarial review, 2026-11-04): a brace list, a glob, a tilde, zsh's `=word`.
+        "gh workflow run --ref {storefront-prod,promote-storefront.yml,-fsha=0123456789ab,-R}"
+        " nightly-diagnostics.yml -R example-org/storefront",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref={main,storefront-prod}",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref {main,-Rexample-org/other}",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref [!shr]*",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -f [!=]*",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront -f groups=~",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront =nightly-diagnostics.yml",
+        # Only main and lane branches: the promotion refs live in a project's adapter, which the
+        # hook may not see when the repository comes from `-R`.
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref prod",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref cert",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref storefront-cert",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref v1.2.3",
+        "gh workflow run nightly-diagnostics.yml -R example-org/storefront --ref refs/tags/v1",
+        # cobra's router reads a glued short flag before the action as taking the next word, and
+        # stops at `--`, so `run` would not be the action gh runs.
+        "gh workflow -Rexample-org/storefront run nightly-diagnostics.yml",
+        "gh workflow -R example-org/storefront -- run nightly-diagnostics.yml",
+        # The actions that change what CI does stay denied whatever they name.
+        "gh workflow enable nightly-diagnostics.yml -R example-org/storefront",
+        "gh workflow disable nightly-diagnostics.yml -R example-org/storefront",
+    ):
+        assert not bg.decide(command, builder=True).allowed, command
+        assert bg.decide(command, builder=False).allowed, command
+
+
+def test_the_command_word_is_found_the_way_cobra_routes_so_a_flag_cannot_hide_it():
+    """cobra (gh's command router) treats every flag it does not know as one that takes a value
+    -- `--title status` is a flag and its value -- and only `--help`/`-h`/`--version` are known
+    booleans on the commands it routes through. The guard used to skip such a flag as ONE token,
+    so the word it saw as the subcommand or action (`status`, `view`) was the word cobra had
+    swallowed, and the command `gh` actually ran was the next one. Found by the adversarial
+    review of the rerun change; the issue write is the defect this guard exists to stop.
+    """
+    for command in (
+        "gh --title status issue create --title x --body y",
+        "gh --job status run rerun --job 456",
+        "gh run --repo view rerun 123 --repo o/r",
+        "gh run -R view rerun 123 -R o/r",
+        "gh run --repo view rerun --job 456 --repo o/r",
+        "gh run --repo view cancel 123 --repo o/r",
+        "gh run --repo view delete 123 --repo o/r",
+        "gh auth --hostname status token --hostname github.com",
+        "gh repo --yes view delete --yes",
+        "gh pr --title view create -l blocked --fill",
+        # ...and the flags in front of the subcommand still reach its own rule, because cobra
+        # hands them to the subcommand's flag parser rather than dropping them.
+        "gh -X POST api repos/o/r/pulls",
+        "gh --method=POST api rate_limit",
+        "gh -f title=x api repos/o/r/pulls",
+        "gh --add-project Roadmap pr create --fill",
+        "gh -l blocked pr create --fill",
+    ):
+        assert not bg.decide(command, builder=True).allowed, command
+        assert bg.decide(command, builder=False).allowed, command
+    for command in (
+        "gh -R o/r pr list",
+        "gh --repo o/r run view 1",
+        "gh --help pr list",
+        "gh run view 1 -R o/r --log-failed",
+        "gh auth status --hostname github.com",
+    ):
+        assert bg.decide(command, builder=True).allowed, command
 
 
 def test_the_credential_and_the_board_write_are_denied_as_a_pair():
@@ -694,6 +1004,25 @@ def test_the_hook_allows_a_builder_the_commands_the_lane_needs(run_cli, tmp_path
     assert res.stdout == ""
 
 
+def test_the_hook_and_the_argv_mode_guard_a_file_marked_lane_from_a_subdirectory(run_cli, tmp_path):
+    """The hook's payload `cwd` is wherever the session last `cd`-ed to, and the shims run in the
+    directory of the command: both must find the marker at the checkout root."""
+    root = _lane(tmp_path, builder=True)
+    (root / ".git").mkdir()
+    sub = root / "src"
+    sub.mkdir()
+    hook = run_cli("builder-guard", "--hook", stdin=_payload(sub, "gh issue create --title x"))
+    assert hook.returncode == 2, (hook.stdout, hook.stderr)
+    argv = run_cli("builder-guard", "--argv", "--", "gh", "issue", "create", cwd=sub)
+    assert argv.returncode == 2, (argv.stdout, argv.stderr)
+    # The human default holds from a subdirectory too.
+    human = _lane(tmp_path / "h", builder=False)
+    (human / ".git").mkdir()
+    (human / "src").mkdir()
+    res = run_cli("builder-guard", "--hook", stdin=_payload(human / "src", "gh issue create"))
+    assert res.returncode == 0, (res.stdout, res.stderr)
+
+
 def test_the_hook_ignores_every_tool_that_is_not_bash(run_cli, tmp_path):
     root = _lane(tmp_path, builder=True)
     res = run_cli(
@@ -773,6 +1102,27 @@ def test_argv_mode_mirrors_the_hook_predicate(run_cli, tmp_path):
         "builder-guard", "--argv", "--target", str(root), "--", "gh", "pr", "list", cwd=root
     )
     assert allowed.returncode == 0, allowed.stderr
+
+
+def test_argv_mode_reaches_the_same_rerun_decision_as_the_hook(run_cli, tmp_path):
+    """The `gh` shim's path: a non-Claude lane gets the failed-jobs re-run and nothing broader."""
+    root = _lane(tmp_path, builder=True)
+
+    def argv(*tokens: str):
+        return run_cli("builder-guard", "--argv", "--target", str(root), "--", *tokens, cwd=root)
+
+    allowed = argv("gh", "run", "rerun", "123", "--failed", "-R", "o/r")
+    assert allowed.returncode == 0, (allowed.stdout, allowed.stderr)
+    for denied in (
+        argv("gh", "run", "rerun", "123", "-R", "o/r"),
+        argv("gh", "run", "rerun", "123", "--job", "456"),
+        argv("gh", "run", "cancel", "123"),
+    ):
+        assert denied.returncode == 2, (denied.stdout, denied.stderr)
+    hook = run_cli(
+        "builder-guard", "--hook", stdin=_payload(root, "gh run rerun 123 --failed -R o/r")
+    )
+    assert hook.returncode == 0, (hook.stdout, hook.stderr)
 
 
 def test_argv_mode_does_not_re_split_a_quoted_argument_into_shell_syntax(run_cli, tmp_path):
@@ -1185,6 +1535,68 @@ def test_the_allow_path_costs_exactly_one_process(tmp_path):
     result = _run_hook_command(env)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     assert _invocations(log) == ["builder-guard --hook"]
+
+
+def _shells() -> list[str]:
+    """`/bin/sh` as shipped, plus dash where it exists: dash is `/bin/sh` on Debian, Ubuntu and
+    WSL, and it exits 2 -- a PreToolUse DENY -- when a redirection cannot be made."""
+    return ["/bin/sh"] + [shell for shell in ("/bin/dash",) if Path(shell).exists()]
+
+
+@pytest.mark.parametrize("shell", _shells())
+def test_a_temp_dir_that_cannot_be_written_never_blocks_a_human(tmp_path, shell):
+    """A stale TMPDIR (a removed sandbox directory), a full or a read-only /tmp: the hook could not
+    create the file it captures the guard's stderr in, dash exited 2 for the failed redirection,
+    and the hook replayed that 2 as a deny -- every Bash call blocked, for humans too."""
+    env, log = _fake_cli(
+        tmp_path, 'case "$1 $2" in "builder-guard --help") exit 0 ;; esac\nexit 0'
+    )
+    argv = [shell, *_hook_shell_argv()[1:]]
+    result = subprocess.run(
+        argv,
+        env=dict(env, TMPDIR=str(tmp_path / "gone")),
+        input=_payload(Path("/nonexistent"), "ls"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert _invocations(log) == ["builder-guard --hook"]
+
+
+@pytest.mark.parametrize("shell", _shells())
+def test_a_temp_dir_that_cannot_be_written_still_lets_a_real_deny_through(tmp_path, shell):
+    """...and the guard still runs, and still denies a builder, without the file."""
+    env, _log = _fake_cli(
+        tmp_path,
+        'case "$1 $2" in "builder-guard --help") exit 0 ;; esac\n'
+        'echo \'{"hookSpecificOutput": {"permissionDecision": "deny"}}\'\n'
+        'echo "Builder lanes reach issues only through tautline board|issue|debt" >&2\n'
+        "exit 2",
+    )
+    argv = [shell, *_hook_shell_argv()[1:]]
+    result = subprocess.run(
+        argv,
+        env=dict(env, TMPDIR=str(tmp_path / "gone")),
+        input=_payload(Path("/nonexistent"), "gh issue create"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "deny" in result.stderr
+
+
+def test_an_exit_two_with_no_deny_object_is_not_a_deny(tmp_path):
+    """The guard writes its deny object to stdout on every deny. A 2 with nothing there came from
+    something else -- a redirection or an argument error -- and must not block a human."""
+    env, _log = _fake_cli(
+        tmp_path, 'case "$1 $2" in "builder-guard --help") exit 0 ;; esac\necho oops >&2\nexit 2'
+    )
+    result = _run_hook_command(env)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert result.stdout == "" and result.stderr == ""
 
 
 def test_the_hook_command_exits_zero_with_no_tautline_on_path(tmp_path):

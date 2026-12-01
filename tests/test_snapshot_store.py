@@ -98,6 +98,10 @@ def fixture_repo(tmp_path):
     (repo / "bin" / "tautline").write_text("#!/bin/sh\necho fixture\n", encoding="utf-8")
     (repo / "bin" / "tautline").chmod(0o755)
     (repo / "VERSION").write_text("0.0.1\n", encoding="utf-8")
+    # `current` refuses a tree that is not a release (no methodology/canonical-rules.md), so a fixture release
+    # that is meant to be swappable in carries the rules file.
+    (repo / "methodology").mkdir()
+    (repo / "methodology" / "canonical-rules.md").write_text("# fixture rules\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(

@@ -180,6 +180,24 @@ def field_value(name: str, value: str) -> dict:
     }
 
 
+def issue_field_value(name: str, value: str, options=None) -> dict:
+    """An ORGANIZATION issue field (GitHub's org-level Priority) as a project card carries it.
+
+    The project API returns it as its own type with the value nested one level down. A query that
+    does not ask for this fragment gets back `{"__typename": "ProjectV2ItemIssueFieldValue"}` and
+    nothing else, which is how priority went unread on a live board (2026-11-06).
+    """
+    return {
+        "__typename": "ProjectV2ItemIssueFieldValue",
+        "field": {"name": name},
+        "issueFieldValue": {
+            "__typename": "IssueFieldSingleSelectValue",
+            "name": value,
+            **({"field": {"options": [{"name": o} for o in options]}} if options else {}),
+        },
+    }
+
+
 def card(
     number: int,
     title: str,
@@ -191,10 +209,14 @@ def card(
     sub=None,
     comments: int = 0,
     size: str = "",
+    priority: str = "",
+    priority_field: str = "Priority",
 ) -> dict:
     values = [field_value("Status", status), field_value("Item Type", item_type)]
     if size:
         values.append(field_value("Size", size))
+    if priority:
+        values.append(issue_field_value(priority_field, priority))
     return {
         "type": "ISSUE",
         "fieldValues": {"nodes": values},
@@ -325,6 +347,194 @@ def test_board_list_keeps_the_boards_own_position_order(http, github_env, run):
     )
     _code, out, _err = run("board", "list")
     assert out.index("third") < out.index("first") < out.index("second")
+
+
+ISSUE_BACKED_PRIORITY = {
+    # How GitHub describes a project column that shows an org issue field: a single-select with
+    # NO options on the project side. The options live on the org's issue field.
+    "__typename": "ProjectV2SingleSelectField",
+    "name": "Priority",
+    "options": [],
+}
+
+
+def _fields_with(*extra) -> list[dict]:
+    return [
+        {
+            "__typename": "ProjectV2SingleSelectField",
+            "name": "Status",
+            "options": [{"name": "Todo"}, {"name": "In Progress"}, {"name": "Done"}],
+        },
+        {
+            "__typename": "ProjectV2SingleSelectField",
+            "name": "Item Type",
+            "options": [{"name": "Feature"}, {"name": "Bug"}],
+        },
+        *extra,
+    ]
+
+
+def test_the_board_query_asks_for_org_issue_field_values(http, github_env, run):
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    run("board", "list")
+    query = http.of("POST /graphql")[0]["body"]["query"]
+    assert "... on ProjectV2ItemIssueFieldValue{" in query
+    assert "issueFieldValue{" in query
+    assert "... on IssueFieldSingleSelectValue{name field{" in query
+
+
+def test_board_list_reads_an_org_issue_field_priority(http, github_env, run):
+    http.route(
+        "POST /graphql",
+        org_board([card(12, "urgent", priority="P0")], fields=_fields_with(ISSUE_BACKED_PRIORITY)),
+    )
+    _code, out, _err = run("board", "list", "--json")
+    assert parse_json(out)["items"][0]["priority"] == "P0"
+
+
+def test_board_list_text_shows_a_priority_column(http, github_env, run):
+    http.route("POST /graphql", org_board([card(12, "urgent", priority="P0"), card(13, "later")]))
+    _code, out, _err = run("board", "list")
+    header = out.splitlines()[1]
+    assert "priority" in header.split()
+    row = next(line for line in out.splitlines() if "urgent" in line)
+    assert "P0" in row.split()
+
+
+def test_board_list_pulls_by_priority_then_board_position(http, github_env, run):
+    http.route(
+        "POST /graphql",
+        org_board(
+            [
+                card(1, "p2-first-on-board", priority="P2"),
+                card(2, "p0-early", priority="P0"),
+                card(3, "unprioritised"),
+                card(4, "p1", priority="P1"),
+                card(5, "p0-late", priority="P0"),
+            ],
+            fields=_fields_with(ISSUE_BACKED_PRIORITY),
+        ),
+    )
+    _code, out, _err = run("board", "list", "--json")
+    assert [item["number"] for item in parse_json(out)["items"]] == [2, 5, 4, 1, 3]
+    _code, text, _err = run("board", "list")
+    order = ["p0-early", "p0-late", "p1", "p2-first-on-board", "unprioritised"]
+    assert [text.index(title) for title in order] == sorted(text.index(t) for t in order)
+
+
+def test_board_list_position_flag_keeps_the_raw_board_order(http, github_env, run):
+    http.route(
+        "POST /graphql",
+        org_board([card(1, "b", priority="P2"), card(2, "a", priority="P0")]),
+    )
+    _code, out, _err = run("board", "list", "--position", "--json")
+    payload = parse_json(out)
+    assert [item["number"] for item in payload["items"]] == [1, 2]
+    assert payload["order"] == "position"
+
+
+def test_board_list_json_names_the_order_it_used(http, github_env, run):
+    http.route("POST /graphql", org_board([card(1, "a", priority="P1")]))
+    _code, out, _err = run("board", "list", "--json")
+    assert parse_json(out)["order"] == "priority"
+
+
+def test_a_project_single_select_priority_ranks_by_its_option_order(http, github_env, run):
+    # A plain project field (not an org issue field) keeps its options, and THEIR order is the
+    # ranking -- "High" outranks "Low" even though it does not sort first alphabetically.
+    priority = {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Priority",
+        "options": [{"name": "Urgent"}, {"name": "High"}, {"name": "Low"}],
+    }
+    cards = [card(1, "low"), card(2, "high"), card(3, "urgent")]
+    cards[0]["fieldValues"]["nodes"].append(field_value("Priority", "Low"))
+    cards[1]["fieldValues"]["nodes"].append(field_value("Priority", "High"))
+    cards[2]["fieldValues"]["nodes"].append(field_value("Priority", "Urgent"))
+    http.route("POST /graphql", org_board(cards, fields=_fields_with(priority)))
+    _code, out, _err = run("board", "list", "--json")
+    assert [item["number"] for item in parse_json(out)["items"]] == [3, 2, 1]
+
+
+def test_an_org_issue_field_ranks_by_the_orgs_option_order(http, github_env, run):
+    # The project declares no options for an org-backed column; the org's order rides on each
+    # value. "Medium" must outrank "Low" although it sorts after it alphabetically.
+    org = ["High", "Medium", "Low"]
+    cards = [card(1, "low"), card(2, "medium"), card(3, "high")]
+    for item, value in zip(cards, ["Low", "Medium", "High"], strict=True):
+        item["fieldValues"]["nodes"].append(issue_field_value("Priority", value, options=org))
+    http.route("POST /graphql", org_board(cards, fields=_fields_with(ISSUE_BACKED_PRIORITY)))
+    _code, out, _err = run("board", "list", "--json")
+    assert [item["number"] for item in parse_json(out)["items"]] == [3, 2, 1]
+    _code, out, _err = run("board", "fields", "--json")
+    names = {f["name"]: f["options"] for f in parse_json(out)["fields"]}
+    assert names["Priority"] == org
+
+
+def test_declared_priority_options_match_case_insensitively(http, github_env, run):
+    priority = {
+        "__typename": "ProjectV2SingleSelectField",
+        "name": "Priority",
+        "options": [{"name": "P0"}, {"name": "P1"}],
+    }
+    cards = [card(1, "undeclared", priority="Later"), card(2, "lower-case", priority="p1")]
+    http.route("POST /graphql", org_board(cards, fields=_fields_with(priority)))
+    _code, out, _err = run("board", "list", "--json")
+    assert [item["number"] for item in parse_json(out)["items"]] == [2, 1]
+
+
+def test_priority_values_rank_numerically_not_as_text(http, github_env, run):
+    http.route(
+        "POST /graphql",
+        org_board([card(1, "p10", priority="P10"), card(2, "p2", priority="P2")]),
+    )
+    _code, out, _err = run("board", "list", "--json")
+    assert [item["number"] for item in parse_json(out)["items"]] == [2, 1]
+
+
+def test_the_priority_field_name_is_configurable(http, github_env, run, target):
+    write_cfg(target, priorityField="Urgency")
+    http.route(
+        "POST /graphql",
+        org_board(
+            [
+                card(1, "ignored-name", priority="P0", priority_field="Priority"),
+                card(2, "configured", priority="P1", priority_field="Urgency"),
+            ]
+        ),
+    )
+    _code, out, _err = run("board", "list", "--json")
+    items = parse_json(out)["items"]
+    assert [item["number"] for item in items] == [2, 1]
+    assert items[0]["priority"] == "P1" and items[1]["priority"] == ""
+
+
+def test_an_empty_priority_field_name_is_a_config_error(http, github_env, run, target):
+    write_cfg(target, priorityField=" ")
+    code, out, err = run("board", "list")
+    assert code != 0
+    assert "priorityField" in out + err
+
+
+def test_board_show_prints_the_priority(http, github_env, run):
+    http.route("POST /graphql", org_board([card(12, "urgent", priority="P0")]))
+    http.route("GET /repos/example-org/example-saas/issues/12", rest_issue(12))
+    _code, out, _err = run("board", "show", "12")
+    assert "priority: P0" in out.splitlines()
+
+
+def test_board_fields_lists_the_values_an_issue_backed_field_carries(http, github_env, run):
+    # The project reports no options for an org issue field; the cards say which values exist.
+    http.route(
+        "POST /graphql",
+        org_board(
+            [card(1, "a", priority="P1"), card(2, "b", priority="P0"), card(3, "c", priority="P1")],
+            fields=_fields_with(ISSUE_BACKED_PRIORITY),
+        ),
+    )
+    _code, out, _err = run("board", "fields", "--json")
+    names = {f["name"]: f["options"] for f in parse_json(out)["fields"]}
+    assert names["Priority"] == ["P0", "P1"]
 
 
 def test_board_list_pages_the_items_connection_with_the_returned_cursor(http, github_env, run):
@@ -678,6 +888,63 @@ def test_issue_show_json(http, github_env, run):
     assert payload["boardStatus"] == "In Progress"
 
 
+IGNORED = "design-standards-ignored"
+
+
+def test_issue_show_prints_the_design_standards_notice_for_a_labelled_issue(http, github_env, run):
+    http.route(
+        "GET /repos/example-org/example-saas/issues/12",
+        rest_issue(12, body="spec", labels=("area:api", IGNORED)),
+    )
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    code, out, _err = run("issue", "show", "12")
+    assert code == 0, out
+    lines = out.splitlines()
+    notice = [line for line in lines if line.startswith("design_standards_ignored: ")]
+    assert notice == list(builder_github.backlog.design_standards_ignored_notice())
+    assert lines.index(notice[0]) < lines.index("> spec"), "the notice comes before the body"
+
+
+def test_issue_show_prints_no_notice_for_an_unlabelled_issue(http, github_env, run):
+    http.route("GET /repos/example-org/example-saas/issues/12", rest_issue(12, body="spec"))
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    code, out, _err = run("issue", "show", "12")
+    assert code == 0, out
+    assert "design_standards_ignored" not in out
+
+
+def test_board_show_prints_the_design_standards_notice_for_a_labelled_issue(http, github_env, run):
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    http.route(
+        "GET /repos/example-org/example-saas/issues/12",
+        rest_issue(12, body="spec", labels=(IGNORED,)),
+    )
+    code, out, _err = run("board", "show", "12")
+    assert code == 0, out
+    notice = [line for line in out.splitlines() if line.startswith("design_standards_ignored: ")]
+    assert notice == list(builder_github.backlog.design_standards_ignored_notice())
+
+
+def test_board_show_prints_no_notice_for_an_unlabelled_issue(http, github_env, run):
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    http.route("GET /repos/example-org/example-saas/issues/12", rest_issue(12, body="spec"))
+    code, out, _err = run("board", "show", "12")
+    assert code == 0, out
+    assert "design_standards_ignored" not in out
+
+
+@pytest.mark.parametrize("verb", ["issue", "board"])
+@pytest.mark.parametrize("labelled", [True, False])
+def test_show_json_carries_a_boolean_and_no_prose_notice(http, github_env, run, verb, labelled):
+    """The envelope stays parseable: the notice is for people, the boolean is for scripts. It is an
+    added top-level key, so every consumer of the existing keys is unaffected."""
+    labels = ("area:api", IGNORED) if labelled else ("area:api",)
+    http.route("GET /repos/example-org/example-saas/issues/12", rest_issue(12, labels=labels))
+    http.route("POST /graphql", org_board([card(12, "Do the thing")]))
+    _code, out, _err = run(verb, "show", "12", "--json")
+    assert parse_json(out)["designStandardsIgnored"] is labelled
+
+
 def test_issue_comments_are_oldest_first_and_last_k_trims_the_tail(http, github_env, run):
     thread = [
         _comment(1, author="alice", body="first", created="2026-01-01T00:00:00Z"),
@@ -940,6 +1207,594 @@ def test_debt_file_json(http, github_env, run):
     assert payload["verb"] == "debt file"
     assert payload["number"] == 99
     assert payload["labels"] == ["tech-debt"]
+
+
+# ================================================================================================
+# issue close: the ONE issue-state write, and only for verified-complete work
+# ================================================================================================
+
+ISSUE_PATH = "/repos/example-org/example-saas/issues/7"
+CLOSE_AC_BODY = """Some context that is not a criterion.
+
+## Acceptance criteria
+
+- [ ] The digest goes out every morning
+- [x] Failures retry twice before alerting
+
+## Notes
+
+- not a criterion either
+"""
+
+
+def _merged_pr(number: int = 41, *, merged: bool = True) -> dict:
+    return {
+        "number": number,
+        "state": "closed" if merged else "open",
+        "merged": merged,
+        "title": "Ship the digest",
+        "body": "Closes #7",
+        "html_url": f"https://github.com/{REPO}/pull/{number}",
+    }
+
+
+def _route_close(http, *, body=CLOSE_AC_BODY, after_state="closed", reason="completed", pr=None):
+    """The happy path's routes: the issue (open, then as read back), the PR, the comment, the close."""
+    before = rest_issue(7, body=body)
+    after = {**rest_issue(7, body=body, state=after_state), "state_reason": reason}
+    http.route(f"GET {ISSUE_PATH}", before)  # the verification read
+    http.route(f"GET {ISSUE_PATH}", before)  # the re-read just before the close
+    http.route(f"GET {ISSUE_PATH}", after)
+    http.route("GET /repos/example-org/example-saas/pulls/41", pr or _merged_pr())
+    http.route(f"POST {ISSUE_PATH}/comments", _comment(1))
+    http.route("GET /repos/example-org/example-saas/issues/comments/1", echo_comment())
+    http.route(f"PATCH {ISSUE_PATH}", after)
+
+
+CLOSE_ARGS = (
+    "issue", "close", "7", "--pr", "41",
+    "--evidence", "1=test_digest_schedule passes; staging sent one at 06:00",
+    "--evidence", "2=test_retry_then_alert passes",
+)
+
+
+def _writes(http) -> list[dict]:
+    return [call for call in http.calls if call["method"] != "GET"]
+
+
+def test_issue_close_comments_the_evidence_then_closes_completed_and_reads_back(
+    http, github_env, run
+):
+    _route_close(http)
+    code, out, err = run(*CLOSE_ARGS)
+    assert code == 0, (out, err)
+    comment = http.of(f"POST {ISSUE_PATH}/comments")[0]["body"]["body"]
+    assert "#41" in comment
+    assert "The digest goes out every morning" in comment
+    assert "test_digest_schedule passes; staging sent one at 06:00" in comment
+    assert "Failures retry twice before alerting" in comment
+    assert "test_retry_then_alert passes" in comment
+    assert "<sub>builder" in comment, "the verification comment carries the lane stamp"
+    patch = http.of(f"PATCH {ISSUE_PATH}")
+    assert len(patch) == 1
+    assert patch[0]["body"] == {"state": "closed", "state_reason": "completed"}, (
+        "closing writes the state and nothing else -- no label, assignee or milestone"
+    )
+    # The comment lands BEFORE the close, so a closed issue always carries its evidence.
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {ISSUE_PATH}/comments", f"PATCH {ISSUE_PATH}"]
+    # NO UNVERIFIED SUCCESS: the issue is read back after the PATCH.
+    last_get = max(i for i, c in enumerate(http.calls) if c["method"] == "GET" and c["path"] == ISSUE_PATH)
+    assert last_get > http.calls.index(http.of(f"PATCH {ISSUE_PATH}")[0])
+    assert "https://github.com/example-org/example-saas/issues/7" in out
+
+
+def test_issue_close_never_touches_the_board(http, github_env, run):
+    """The board is moved by a separate process, never by this verb: not one GraphQL call."""
+    _route_close(http)
+    code, _out, _err = run(*CLOSE_ARGS)
+    assert code == 0
+    assert not http.of("POST /graphql"), "issue close must not read or write the project board"
+    assert all("/projects" not in call["path"] for call in http.calls)
+
+
+def test_issue_close_json(http, github_env, run):
+    _route_close(http)
+    code, out, _err = run(*CLOSE_ARGS, "--json")
+    assert code == 0
+    payload = parse_json(out)
+    assert payload["verb"] == "issue close"
+    assert payload["number"] == 7
+    assert payload["state"] == "closed"
+    assert payload["stateReason"] == "completed"
+    assert payload["prs"] == [41]
+    assert payload["criteria"] == 2
+    assert payload["commentUrl"].endswith("#issuecomment-1")
+    assert payload["verified"] is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "No criteria in here at all.",
+        "## Acceptance criteria\n\nPlease make it good.\n",
+        "## Acceptance criteria\n\n```\n- inside a fence\n```\n",
+    ],
+)
+def test_issue_close_refuses_an_issue_with_no_acceptance_criteria(http, github_env, run, body):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body=body))
+    code, _out, err = run("issue", "close", "7", "--pr", "41")
+    assert code == 1
+    assert "acceptance criteria" in err.lower()
+    assert "--evidence '1=...'" in err, "the refusal says how to state inferred criteria"
+    assert not _writes(http)
+
+
+INFERRED_ARGS = (
+    "issue", "close", "7", "--pr", "41",
+    "--evidence", "1=the rule reads generated dates; 20 checks pass on main",
+    "--evidence", "2=a gate phase runs it; test:pr lists it",
+)
+
+
+def test_issue_close_with_no_heading_closes_on_inferred_criteria_stated_with_evidence(http, github_env, run):
+    _route_close(http, body="Some context.\n\n- not a criterion\n")
+    code, out, err = run(*INFERRED_ARGS)
+    assert code == 0, (out, err)
+    comment = http.of(f"POST {ISSUE_PATH}/comments")[0]["body"]["body"]
+    assert "Inferred acceptance criteria (no heading on the card; delivery rule 4)" in comment
+    assert "- [x] 1. the rule reads generated dates; 20 checks pass on main" in comment
+    assert "- [x] 2. a gate phase runs it; test:pr lists it" in comment
+    assert http.of(f"PATCH {ISSUE_PATH}")[0]["body"] == {"state": "closed", "state_reason": "completed"}
+
+
+@pytest.mark.parametrize("evidence", [("2=only the second",), ("1=a", "3=c")])
+def test_issue_close_refuses_inferred_criteria_numbered_with_a_gap(http, github_env, run, evidence):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body="No heading here."))
+    args = ["issue", "close", "7", "--pr", "41"]
+    for value in evidence:
+        args += ["--evidence", value]
+    code, _out, err = run(*args)
+    assert code == 1
+    assert "no gap" in err
+    assert not _writes(http)
+
+
+def test_issue_close_with_a_heading_still_needs_evidence_for_each_listed_criterion(http, github_env, run):
+    _route_close(http)
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=done and tested")
+    assert code == 1
+    assert "Failures retry twice before alerting" in err
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "## Proposed acceptance criteria\n- A\n- B\n",
+        "### 3. Acceptance criteria\n- A\n",
+        "> **Done when**\n> - A\n",
+        "### Done when\n\nNothing is listed here.\n",
+    ],
+)
+def test_issue_close_never_infers_for_a_card_that_names_a_criteria_section(http, github_env, run, body):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body=body))
+    code, _out, err = run(*INFERRED_ARGS)
+    assert code == 1
+    assert "acceptance criteria" in err.lower()
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize("value", ["1=done", "1=deferred to #12; not met", "1=CSV export; not implemented"])
+def test_issue_close_inferred_criteria_still_face_the_evidence_checks(http, github_env, run, value):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body="No heading here."))
+    code, _out, _err = run("issue", "close", "7", "--pr", "41", "--evidence", value)
+    assert code == 1
+    assert not _writes(http)
+
+
+def test_issue_close_inferred_refuses_a_body_edited_while_verifying(http, github_env, run):
+    before = rest_issue(7, body="Export CSV")
+    edited = rest_issue(7, body="Export CSV and PDF")
+    http.route(f"GET {ISSUE_PATH}", before)
+    http.route(f"GET {ISSUE_PATH}", edited)
+    http.route("GET /repos/example-org/example-saas/pulls/41", _merged_pr())
+    http.route(f"POST {ISSUE_PATH}/comments", _comment(1))
+    http.route("GET /repos/example-org/example-saas/issues/comments/1", echo_comment())
+    code, _out, err = run(*INFERRED_ARGS)
+    assert code == 1
+    assert "changed while it was being verified" in err
+    assert not http.of(f"PATCH {ISSUE_PATH}")
+
+
+def test_issue_close_json_reports_inferred(http, github_env, run):
+    _route_close(http, body="No heading here.")
+    code, out, _err = run(*INFERRED_ARGS, "--json")
+    assert code == 0
+    assert parse_json(out)["inferred"] is True
+
+
+def test_issue_close_with_an_empty_heading_does_not_take_inferred_criteria(http, github_env, run):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body="## Acceptance criteria\n\nPlease make it good.\n"))
+    code, _out, err = run(*INFERRED_ARGS)
+    assert code == 1
+    assert "acceptance criteria" in err.lower()
+    assert not _writes(http)
+
+
+def test_issue_close_refuses_when_a_criterion_has_no_evidence(http, github_env, run):
+    _route_close(http)
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=done and tested")
+    assert code == 1
+    assert "2" in err and "Failures retry twice before alerting" in err, "names what is missing"
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize(
+    "evidence, needle",
+    [
+        (("1=a", "2=b", "3=c"), "3"),  # no third criterion
+        (("1=a", "1=again", "2=b"), "more than once"),
+        (("1=a", "2=   "), "2"),  # blank evidence is no evidence
+    ],
+)
+def test_issue_close_refuses_evidence_that_does_not_map_one_to_one(
+    http, github_env, run, evidence, needle
+):
+    _route_close(http)
+    argv = ["issue", "close", "7", "--pr", "41"]
+    for value in evidence:
+        argv += ["--evidence", value]
+    code, _out, err = run(*argv)
+    assert code == 1
+    assert needle in err
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["DEFERRED: next sprint", "partial - retries done", "N/A", "out of scope for this PR", "TODO"],
+)
+def test_issue_close_refuses_evidence_that_admits_the_criterion_is_not_met(
+    http, github_env, run, value
+):
+    """The tripwire for the closure RCA: an unmet criterion reframed as a deferral is not evidence."""
+    _route_close(http)
+    code, _out, err = run(
+        "issue", "close", "7", "--pr", "41", "--evidence", "1=test_digest passes", "--evidence", f"2={value}"
+    )
+    assert code == 1
+    assert "not met" in err.lower()
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize("value", ["1", "x=foo", "=foo", "0=foo"])
+def test_issue_close_refuses_malformed_evidence_before_any_request(http, github_env, run, value):
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", value)
+    assert code == 1
+    assert "--evidence" in err
+    assert not http.calls
+
+
+def test_issue_close_requires_a_pr(http, github_env, run):
+    code, _out, err = run("issue", "close", "7", "--evidence", "1=a")
+    assert code == 1
+    assert "--pr" in err
+    assert not http.calls
+
+
+def test_issue_close_refuses_a_pr_that_is_not_merged(http, github_env, run):
+    _route_close(http, pr=_merged_pr(merged=False))
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "#41" in err and "merged" in err.lower()
+    assert not _writes(http)
+
+
+def test_issue_close_refuses_an_issue_that_is_already_closed(http, github_env, run):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body=CLOSE_AC_BODY, state="closed"))
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "already closed" in err.lower()
+    assert not _writes(http)
+
+
+def test_issue_close_refuses_a_pull_request_number(http, github_env, run):
+    http.route(
+        f"GET {ISSUE_PATH}",
+        {**rest_issue(7, body=CLOSE_AC_BODY), "pull_request": {"url": "x"}},
+    )
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "pull request" in err.lower()
+    assert not _writes(http)
+
+
+def test_issue_close_that_reads_back_open_is_a_failure(http, github_env, run):
+    """The planted defect: GitHub said 200 to the PATCH but the issue is still open."""
+    _route_close(http, after_state="open", reason=None)
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "read" in err.lower() and "open" in err.lower()
+
+
+def test_issue_close_that_reads_back_not_planned_is_a_failure(http, github_env, run):
+    _route_close(http, reason="not_planned")
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "not_planned" in err
+
+
+# --- the criteria reader ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (CLOSE_AC_BODY, ["The digest goes out every morning", "Failures retry twice before alerting"]),
+        ("**Acceptance Criteria:**\n1. one\n2) two\n\nTrailing prose.\n", ["one", "two"]),
+        ("Acceptance criteria:\n* [X] ticked\n+ plain\n", ["ticked", "plain"]),
+        ("### ACCEPTANCE CRITERIA ###\n- top\n  - nested detail\n- next\n", ["top", "next"]),
+        ("## Acceptance criteria\n- a\n```\n- fenced\n```\n- b\n### Out of scope\n- c\n", ["a", "b"]),
+        ("## Acceptance criterion\n- only one\n", ["only one"]),
+        ("## Acceptance criteria\n- a\n\n## Acceptance criteria (perf)\n- b\n", ["a", "b"]),
+        ("## Criteria for acceptance\n- not matched\n", []),
+        # "Done when" is the same statement of done, in every heading shape the criteria reader knows.
+        ("### Done when\n\n* a\n* b\n", ["a", "b"]),
+        ("## DONE WHEN\n- a\n", ["a"]),
+        ("**Done when:**\n- a\n- b\n\nOrigin:\n<sub>builder</sub>\n", ["a", "b"]),
+        ("Done when:\n- [ ] one\n- [x] two\n", ["one", "two"]),
+        ("Done when\n---------\n- a\n\nOut of scope\n---\n- nope\n", ["a"]),
+        ("Done when\n===\n1. a\n2. b\n", ["a", "b"]),
+        ("## Done when (perf)\n- a\n", ["a"]),
+        # Near misses and ended sections do not match.
+        ("**Done once:**\n- not matched\n", []),
+        ("## Criteria for acceptance\n- not matched\n## Done\n- nor this\n", []),
+        ("### Done when\n- a\n\n## Notes\n- not a criterion\n", ["a"]),
+        ("## Notes\n- x\n\n### Done when\n\nNothing is listed here yet.\n\n## Notes\n- y\n", []),
+    ],
+)
+def test_acceptance_criteria_reads_top_level_items_under_the_heading(body, expected):
+    assert builder_github.acceptance_criteria(body) == expected
+
+
+# The shape the owners' issue tooling files (synthetic text: `### Done when` over a `*` list).
+OWNER_FILED_BODY = (
+    "### What to change\n\nPerform a security review.\n\n"
+    "### Done when\n\n"
+    "* Review of security posture of the example-saas application has been performed with documentation "
+    "of the review attached to this case.\n"
+)
+
+
+def test_acceptance_criteria_reads_the_done_when_list_of_an_owner_filed_card():
+    assert builder_github.acceptance_criteria(OWNER_FILED_BODY) == [
+        "Review of security posture of the example-saas application has been performed with documentation "
+        "of the review attached to this case."
+    ]
+
+
+def test_issue_close_closes_an_owner_filed_card_shape_against_its_one_done_when_item(http, github_env, run):
+    _route_close(http, body=OWNER_FILED_BODY)
+    code, out, err = run("issue", "close", "7", "--pr", "41", "--evidence",
+                         "1=docs/security-review.md attached to the card")
+    assert code == 0, (out, err)
+    assert [c["method"] for c in _writes(http)] == ["POST", "PATCH"]
+
+
+def test_acceptance_criteria_reads_both_sections_in_order_when_a_body_has_both():
+    body = (
+        "## Acceptance criteria\n- a\n- b\n\n"
+        "## Context\nprose\n\n"
+        "### Done when\n- c\n\n"
+        "## Acceptance criteria (perf)\n- d\n"
+    )
+    assert builder_github.acceptance_criteria(body) == ["a", "b", "c", "d"]
+
+
+def test_issue_close_demands_evidence_for_both_sections_when_a_body_has_both(http, github_env, run):
+    body = "## Acceptance criteria\n- a\n\n### Done when\n- b\n"
+    _route_close(http, body=body)
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=test_a passes")
+    assert code == 1
+    assert "2" in err and "b" in err, "the Done when item is demanded, not skipped"
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        # The reported case: a deeper matching heading inside an open section is a sub-heading of it,
+        # so the sibling sub-heading after it can no longer close the section and drop `c`.
+        ("## Acceptance criteria\n- a\n### Done when\n- b\n### Rollout\n- c\n## Notes\n- d\n",
+         ["a", "b", "c"]),
+        ("## Done when\n- a\n### Acceptance criteria\n- b\n### Rollout\n- c\n## Notes\n- d\n",
+         ["a", "b", "c"]),
+        # The same shrinkage exists today for the original heading, with no Done when involved.
+        ("## Acceptance criteria\n- a\n### Acceptance criteria (perf)\n- b\n### Rollout\n- c\n",
+         ["a", "b", "c"]),
+        ("## Acceptance criteria\n- a\n**Done when:**\n- b\n**Rollout**\n- c\n", ["a", "b", "c"]),
+        # A matching heading at the same or a shallower level still opens a section, as before.
+        ("### Acceptance criteria\n- a\n### Done when\n- b\n### Rollout\n- not c\n", ["a", "b"]),
+        ("### Acceptance criteria\n- a\n## Done when\n- b\n### Rollout\n- c\n## Notes\n- not d\n",
+         ["a", "b", "c"]),
+        ("Done when:\n- a\nAcceptance criteria:\n- b\nOther:\n- not c\n", ["a", "b"]),
+        # A deeper matching heading under an `Out of scope` sub-heading is read: more, never less.
+        ("## Acceptance criteria\n- a\n### Out of scope\n- x\n#### Done when\n- b\n", ["a", "b"]),
+    ],
+)
+def test_a_deeper_matching_heading_never_shrinks_the_criteria(body, expected):
+    assert builder_github.acceptance_criteria(body) == expected
+
+
+def test_the_heading_set_is_fixed_in_code_and_not_a_knob():
+    import inspect
+
+    assert builder_github.AC_HEADINGS == ("acceptance criteri", "done when")
+    assert list(inspect.signature(builder_github.acceptance_criteria).parameters) == ["body"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "**Done when:**\n\nNothing is listed here.\n",
+        "### Done when\n\n```\n- inside a fence\n```\n",
+        "**Done once:**\n- a\n",
+        "## Criteria for acceptance\n- a\n",
+        "## Notes\n- a\n",
+    ],
+)
+def test_issue_close_refusal_names_both_headings(http, github_env, run, body):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body=body))
+    code, _out, err = run("issue", "close", "7", "--pr", "41")
+    assert code == 1
+    assert "`Acceptance criteria`" in err and "`Done when`" in err
+    assert not _writes(http)
+
+
+
+# --- review regressions: every input here once closed an issue with a criterion unread --------
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("## Acceptance criteria\n- general\n### Performance\n- p95 < 100ms\n", ["general", "p95 < 100ms"]),
+        ("## Acceptance criteria\n- general\n**Performance**\n- p95 < 100ms\n", ["general", "p95 < 100ms"]),
+        ("## Acceptance criteria\n- a\n**Note:** run with **--strict**\n- b\n", ["a", "b"]),
+        ("## Acceptance criteria\n- a\n<!--\n### Template hint\n- hint\n-->\n- b\n", ["a", "b"]),
+        ("## Acceptance criteria\n- a\n# of retries capped at 3\n- b\n", ["a"]),  # ATX h1 is a peer: ends it
+        ("## Acceptance criteria\n- a\n### Out of scope\n- x\n### Security\n- s\n", ["a", "s"]),
+        ("## Acceptance criteria\n- a, e.g.\n  ````md\n  ```\n  ````\n- b\n", ["a, e.g.", "b"]),
+        ("## Acceptance criteria\n- a\n~~~\n```\n~~~\n- b\n", ["a", "b"]),
+        ("## Acceptance criteria\n- A\n\n~~~~text\n~~~\n~~~~\n\n- B\n", ["A", "B"]),
+        ("## Acceptance criteria\n- A\n - B\n", ["A", "B"]),
+        ("## Acceptance criteria\n- Security\n  - [ ] Reject anonymous writes\n  - detail\n",
+         ["Security", "Reject anonymous writes"]),
+        ("Acceptance criteria\n-------------------\n- B\n\n## Acceptance criteria (perf)\n- A\n", ["B", "A"]),
+        ("Acceptance criteria\n===\n- one\n\nOut of scope\n---\n- nope\n", ["one"]),
+        ("## Acceptance criteria\n- a\n- - -\n- b\n", ["a", "b"]),
+        ("## Acceptance criteria\r\n- a\r\n- b\r\n", ["a", "b"]),
+    ],
+)
+def test_acceptance_criteria_errs_toward_reading_too_much(body, expected):
+    assert builder_github.acceptance_criteria(body) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Implemented deferred execution; test_deferred_jobs passes",
+        "Verified no records are partially committed; test_atomic_write passes",
+        "Partial refunds computed per line item: test_partial_refund passes",
+        "Pending jobs are drained before exit (test_drain)",
+        "N/A cells render as '-' in test_table_render",
+        "Unsupported verbs return 501 Not Implemented (test_verbs)",
+    ],
+)
+def test_issue_close_accepts_honest_evidence_that_uses_verdict_words_as_prose(
+    http, github_env, run, value
+):
+    _route_close(http)
+    code, out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=test_digest passes",
+                         "--evidence", f"2={value}")
+    assert code == 0, (out, err)
+
+
+@pytest.mark.parametrize("value", ["Unmet; tracked in #123", "moved to #456", "fixed, then deferred to #12",
+                                   "not applicable here", "descoped"])
+def test_issue_close_refuses_more_spellings_of_unmet(http, github_env, run, value):
+    _route_close(http)
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=test_digest passes",
+                          "--evidence", f"2={value}")
+    assert code == 1
+    assert "not met" in err.lower()
+    assert not _writes(http)
+
+
+@pytest.mark.parametrize("value", ["done", ".", "verified", "Passes!"])
+def test_issue_close_refuses_a_verdict_in_place_of_evidence(http, github_env, run, value):
+    _route_close(http)
+    code, _out, err = run("issue", "close", "7", "--pr", "41", "--evidence", "1=test_digest passes",
+                          "--evidence", f"2={value}")
+    assert code == 1
+    assert "verdict, not evidence" in err
+    assert not _writes(http)
+
+
+def test_issue_close_refuses_a_merged_pr_that_does_not_name_the_issue(http, github_env, run):
+    _route_close(http, pr={**_merged_pr(), "body": "Closes #70 and #17"})
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "never mentions issue #7" in err
+    assert not _writes(http)
+
+
+def test_issue_close_accepts_a_pr_that_names_the_issue_by_url(http, github_env, run):
+    _route_close(http, pr={**_merged_pr(), "body": f"Refs https://github.com/{REPO}/issues/7"})
+    code, out, err = run(*CLOSE_ARGS)
+    assert code == 0, (out, err)
+
+
+def test_issue_close_refuses_when_criteria_change_before_the_close(http, github_env, run):
+    """A criterion added while the lane verified: the close does not happen."""
+    _route_close(http)
+    http.routes[f"GET {ISSUE_PATH}"][1] = (
+        rest_issue(7, body=CLOSE_AC_BODY.replace("\n\n## Notes", "\n- [ ] A third thing\n\n## Notes")),
+        {},
+    )
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "changed while it was being verified" in err
+    assert not http.of(f"PATCH {ISSUE_PATH}"), "the issue must not be closed"
+
+
+def test_issue_close_reports_criteria_that_changed_during_the_close(http, github_env, run):
+    after = {**rest_issue(7, body=CLOSE_AC_BODY + "## Acceptance criteria (more)\n- extra\n", state="closed"),
+             "state_reason": "completed"}
+    _route_close(http)
+    http.routes[f"GET {ISSUE_PATH}"][2] = (after, {})
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "changed during the close" in err
+
+
+def test_issue_close_reads_the_state_back_when_the_close_request_fails(http, github_env, run):
+    _route_close(http)
+    http.routes[f"GET {ISSUE_PATH}"][2] = (rest_issue(7, body=CLOSE_AC_BODY), {})
+    http.fail(f"PATCH {ISSUE_PATH}", 502)
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "close request failed" in err and "now reads as open" in err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("issue", "comment", "7", "--body", "x", "--pr", "41"),
+        ("issue", "show", "7", "--evidence", "1=x"),
+        ("issue", "close", "7", "--pr", "41", "--evidence", "1=x", "--body", "note"),
+    ],
+)
+def test_issue_flags_that_the_action_would_ignore_are_refused(http, github_env, run, argv):
+    code, _out, err = run(*argv)
+    assert code == 1
+    assert "belong to" in err
+    assert not http.calls
+
+
+def test_issue_show_numbers_the_criteria_the_way_close_counts_them(http, github_env, run):
+    http.route(f"GET {ISSUE_PATH}", rest_issue(7, body=CLOSE_AC_BODY))
+    http.route("POST /graphql", org_board([card(7, "Do the thing")]))
+    code, out, _err = run("issue", "show", "7")
+    assert code == 0
+    assert "  1. The digest goes out every morning" in out.splitlines()
+    assert "  2. Failures retry twice before alerting" in out.splitlines()
+    _code, out, _err = run("issue", "show", "7", "--json")
+    assert parse_json(out)["acceptanceCriteria"] == [
+        "The digest goes out every morning",
+        "Failures retry twice before alerting",
+    ]
 
 
 # ================================================================================================
@@ -1253,3 +2108,217 @@ def test_a_verb_that_needs_an_issue_number_says_which_verb(http, github_env, run
         assert wanted in err, (argv, err)
         assert "None" not in err, argv
     assert not http.calls
+
+
+# ================================================================================================
+# issue close: the design-standards-ignored gate
+# ================================================================================================
+
+COMMENTS_PATH = f"{ISSUE_PATH}/comments"
+STANDARDS_PR = "https://github.com/Tautlines/tautline-dev/pull/670"
+RCA_BODY = (
+    "**Root-cause analysis (design-standards-ignored, steps 1-4).** Standard: none existed; "
+    "DS-12 is added. Root cause: the standard was missing. Fix in Tautline: " + STANDARDS_PR
+)
+
+
+def _route_labelled_close(http, thread):
+    """The close happy path for an issue carrying the label, with `thread` as its comments."""
+    labelled = rest_issue(7, body=CLOSE_AC_BODY, labels=("area:api", IGNORED))
+    after = {**rest_issue(7, body=CLOSE_AC_BODY, labels=("area:api", IGNORED), state="closed"),
+             "state_reason": "completed"}
+    http.route(f"GET {ISSUE_PATH}", labelled)
+    http.route(f"GET {ISSUE_PATH}", labelled)
+    http.route(f"GET {ISSUE_PATH}", after)
+    http.route("GET /repos/example-org/example-saas/pulls/41", _merged_pr())
+    http.route(f"GET {COMMENTS_PATH}", thread)
+    http.route(f"POST {COMMENTS_PATH}", _comment(9))
+    http.route("GET /repos/example-org/example-saas/issues/comments/9", echo_comment())
+    http.route(f"PATCH {ISSUE_PATH}", after)
+
+
+def test_issue_close_of_a_labelled_issue_with_no_root_cause_analysis_closes_and_says_so(
+    http, github_env, run
+):
+    """Operator ruling 2026-10-27: delivery never stops for the design-standards process, which
+    runs apart from it. A labelled item whose thread holds no analysis still closes; the missing
+    record is said on stderr and written into the verification comment, where the standards
+    process can find it."""
+    _route_labelled_close(http, [_comment(1, body="Bot intake assessment: improvement")])
+    code, out, err = run(*CLOSE_ARGS, "--json")
+    assert code == 0, (out, err)
+    assert "design standards:" in err
+    assert "no comment on it is a root-cause analysis" in err
+    assert "closed anyway" in err
+    assert "tautline standards" in err
+    comment = http.of(f"POST {COMMENTS_PATH}")[0]["body"]["body"]
+    assert "no root-cause analysis on this item yet" in comment
+    assert parse_json(out)["designStandards"] == {"standards": [], "pullRequest": None}
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_of_an_analysis_with_no_tautline_pull_request_closes_and_says_so(
+    http, github_env, run
+):
+    """The analysis is on record, the Tautline pull request is not (a patch file or a pushed branch
+    is where step 3 stalls when an agent cannot open one). The close goes ahead and records the
+    standards named; the missing link is said, not enforced."""
+    thread = [
+        _comment(1, body="Root-cause analysis: DS-10 was ignored. Patch file: /tmp/tautline.patch "
+                         "on branch feat/ds-10, pushed."),
+    ]
+    _route_labelled_close(http, thread)
+    code, out, err = run(*CLOSE_ARGS, "--json")
+    assert code == 0, (out, err)
+    assert "DS-10" in err
+    assert "no Tautline pull request is linked yet" in err
+    assert "closed anyway" in err
+    comment = http.of(f"POST {COMMENTS_PATH}")[0]["body"]["body"]
+    assert "names DS-10" in comment and "no Tautline pull request linked yet" in comment
+    assert parse_json(out)["designStandards"] == {"standards": ["DS-10"], "pullRequest": None}
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_of_a_root_cause_comment_that_names_no_standard_closes_and_says_so(
+    http, github_env, run
+):
+    _route_labelled_close(http, [_comment(1, body="Root cause: nobody checked. PR " + STANDARDS_PR)])
+    code, out, err = run(*CLOSE_ARGS, "--json")
+    assert code == 0, (out, err)
+    assert "no comment on it is a root-cause analysis" in err
+    assert parse_json(out)["designStandards"] == {"standards": [], "pullRequest": None}
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_of_a_labelled_issue_records_the_standards_and_the_pull_request(
+    http, github_env, run
+):
+    """The analysis and the PR link may be in different comments (a lane writes the analysis; the
+    orchestrator opens the PR later). Both land in the verification comment and the envelope."""
+    thread = [
+        _comment(1, body="Root-cause analysis: DS-13 and DS-14 were missing; DS-13 is the one "
+                         "this screen broke. Patch quoted below."),
+        _comment(2, body="Tautline PR opened: " + STANDARDS_PR),
+    ]
+    _route_labelled_close(http, thread)
+    code, out, err = run(*CLOSE_ARGS, "--json")
+    assert code == 0, (out, err)
+    comment = http.of(f"POST {COMMENTS_PATH}")[0]["body"]["body"]
+    assert "DS-13, DS-14" in comment
+    assert STANDARDS_PR in comment
+    payload = parse_json(out)
+    assert payload["designStandards"] == {"standards": ["DS-13", "DS-14"], "pullRequest": STANDARDS_PR}
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_of_an_unlabelled_issue_never_reads_the_thread(http, github_env, run):
+    """The gate costs an unlabelled close nothing: no comments request, same envelope key set plus
+    a null `designStandards`."""
+    _route_close(http)
+    code, out, _err = run(*CLOSE_ARGS, "--json")
+    assert code == 0
+    assert not http.of(f"GET {COMMENTS_PATH}")
+    assert parse_json(out)["designStandards"] is None
+    assert "Design standards" not in http.of(f"POST {ISSUE_PATH}/comments")[0]["body"]["body"]
+
+
+def test_design_standards_rca_reads_a_thread():
+    from tautline_methodology.backlog import design_standards_rca
+
+    empty = design_standards_rca([])
+    assert empty == {"analysis": None, "standards": [], "pull_request": None}
+    record = design_standards_rca([
+        "triage note",
+        "Root-cause analysis. DS-12 missing, DS-10 stretched, DS-12 again.",
+        "Tautline PR: https://github.com/tautlines/tautline-dev/pull/670 (and a product PR "
+        "https://github.com/example-org/example-saas/pull/41)",
+    ])
+    assert record["standards"] == ["DS-10", "DS-12"], "ids once each, numeric order"
+    assert record["pull_request"] == "https://github.com/tautlines/tautline-dev/pull/670"
+    # A PR linked BEFORE the analysis (a triage note citing another item's fix) is not this fix.
+    early = design_standards_rca([
+        "same as https://github.com/tautlines/tautline-dev/pull/660 for #3165",
+        "Root cause: DS-14 missing. Patch file attached.",
+    ])
+    assert early["standards"] == ["DS-14"] and early["pull_request"] is None
+    # Spellings people use: "RCA", lower-case ids, http and www.
+    loose = design_standards_rca([
+        "RCA: ds-12 was never written. Fix: http://www.github.com/Tautlines/tautline-dev/pull/670."
+    ])
+    assert loose["standards"] == ["DS-12"]
+    assert loose["pull_request"] == "http://www.github.com/Tautlines/tautline-dev/pull/670"
+    # A pull request in another repository, an issue link, or a branch is not step 3.
+    none = design_standards_rca([
+        "Root cause: DS-1. See https://github.com/example-org/example-saas/pull/41 and "
+        "https://github.com/tautlines/tautline-dev/issues/5 and branch feat/ds-1 pushed."
+    ])
+    assert none["standards"] == ["DS-1"] and none["pull_request"] is None
+
+
+def test_issue_close_notes_a_label_that_arrives_during_verification_and_still_closes(
+    http, github_env, run
+):
+    """A label added between the first read and the pre-close re-read is said on stderr; the close
+    goes ahead (the design-standards process picks the item up from its label, not from a refusal)."""
+    plain = rest_issue(7, body=CLOSE_AC_BODY)
+    labelled = rest_issue(7, body=CLOSE_AC_BODY, labels=("area:api", IGNORED))
+    after = {**rest_issue(7, body=CLOSE_AC_BODY, labels=("area:api", IGNORED), state="closed"),
+             "state_reason": "completed"}
+    http.route(f"GET {ISSUE_PATH}", plain)
+    http.route(f"GET {ISSUE_PATH}", labelled)
+    http.route(f"GET {ISSUE_PATH}", after)
+    http.route("GET /repos/example-org/example-saas/pulls/41", _merged_pr())
+    http.route(f"POST {ISSUE_PATH}/comments", _comment(9))
+    http.route("GET /repos/example-org/example-saas/issues/comments/9", echo_comment())
+    http.route(f"PATCH {ISSUE_PATH}", after)
+    code, out, err = run(*CLOSE_ARGS)
+    assert code == 0, (out, err)
+    assert "labelled" in err and "while it was being verified" in err
+    assert "closed anyway" in err and "tautline standards" in err
+    assert http.of(f"PATCH {ISSUE_PATH}"), "the close happens"
+
+
+def test_issue_close_of_a_labelled_issue_with_an_empty_thread_closes_and_says_so(
+    http, github_env, run
+):
+    _route_labelled_close(http, [])
+    code, out, err = run(*CLOSE_ARGS)
+    assert code == 0, (out, err)
+    assert "no comment on it is a root-cause analysis" in err and "closed anyway" in err
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_treats_a_pr_linked_only_before_the_analysis_as_not_yet_linked(
+    http, github_env, run
+):
+    """A Tautline PR mentioned before the analysis is another item's fix, not this one's step 3:
+    the record carries the standard and no pull request, said on stderr; the close goes ahead."""
+    thread = [
+        _comment(1, body="Triage: same shape as #3165, whose fix was " + STANDARDS_PR),
+        _comment(2, body="Root-cause analysis: DS-14 was missing. Patch file in the scratchpad."),
+    ]
+    _route_labelled_close(http, thread)
+    code, out, err = run(*CLOSE_ARGS, "--json")
+    assert code == 0, (out, err)
+    assert "DS-14" in err and "no Tautline pull request is linked yet" in err
+    assert parse_json(out)["designStandards"] == {"standards": ["DS-14"], "pullRequest": None}
+    methods = [call["method"] + " " + call["path"] for call in _writes(http)]
+    assert methods == [f"POST {COMMENTS_PATH}", f"PATCH {ISSUE_PATH}"]
+
+
+def test_issue_close_writes_nothing_when_the_thread_cannot_be_read(http, github_env, run):
+    """Every check before any write holds for the new read too: a failing comments request leaves
+    the issue with no evidence comment and no close."""
+    labelled = rest_issue(7, body=CLOSE_AC_BODY, labels=("area:api", IGNORED))
+    http.route(f"GET {ISSUE_PATH}", labelled)
+    http.route("GET /repos/example-org/example-saas/pulls/41", _merged_pr())
+    http.fail(f"GET {COMMENTS_PATH}", 500)
+    code, _out, err = run(*CLOSE_ARGS)
+    assert code == 1
+    assert "500" in err or "comments" in err
+    assert not _writes(http)

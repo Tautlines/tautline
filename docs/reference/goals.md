@@ -16,8 +16,9 @@ Every project's rendered `CLAUDE.md`/`AGENTS.md` carries a standing "Working sty
 in every session by construction -- see `docs/reference/lean-migration.md`. It covers working
 autonomously and assuming the operator is away, how to handle being blocked (work everything else
 in scope exhaustively; ask at most one exact question per true blocker, asynchronously, never a
-menu of options), fanning out independent work to subagents, and requiring evidence before
-claiming success.
+menu of options), fanning out independent work to subagents, requiring evidence before
+claiming success, and minding the host's memory (stagger heavy runs, cap parallel subagents,
+tell other lanes).
 
 That block is the source of truth for the exact wording. A goal does not restate it: two copies of
 the same norm drift the moment one of them changes, and a goal that spends its character budget
@@ -48,7 +49,9 @@ state a plain floor (tests pass, reviewed, working) when it does not.
 **The actual handoff line.** The single most commonly missed piece. "Done when: a PR is open"
 authorizes exactly the stop this bar exists to prevent -- an agent that opens a PR and then waits
 for someone to notice it. Name the real finish line instead: the PR is merged, or armed to merge
-without further help (auto-merge or merge queue).
+without further help (auto-merge or merge queue). When the work lands as more than one PR, the
+bar is the batch landed -- one roll-up PR or a merge queue that batches, one gate run -- not each
+PR armed on its own and run through serially.
 
 **One proof command.** Something the agent can run whose output shows the state, so "done" is a
 command result both of you can read the same way, not a claim either of you has to take on trust.
@@ -66,7 +69,7 @@ what buys space for everything above.
 - [ ] States what may be touched, and what may not when that matters
 - [ ] "Done when:" names a falsifiable bar, not a feeling
 - [ ] The bar names the actual handoff line -- merged, or armed to merge (auto-merge or merge
-      queue) -- not just "a PR is open"
+      queue) -- not just "a PR is open"; several PRs land as one batch
 - [ ] Names one proof command
 - [ ] Adds only what's goal-specific -- does not restate the ambient working norms already in the
       adapter

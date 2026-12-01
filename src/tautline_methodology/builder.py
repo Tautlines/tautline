@@ -9,8 +9,10 @@ This module is the ONE place two facts live, so the verbs (`builder_github`), th
    markers, either of which is sufficient:
      - the environment variable TAUTLINE_ROLE=builder (machine-wide on builder-only machines via
        the methodology env file, or exported by a lane orchestrator or `tautline builder-env`), or
-     - the file `.ai-work/lane-role` under the target containing the single word `builder`
-       (written by `tautline lane-role builder`).
+     - the file `.ai-work/lane-role` containing the single word `builder` (written by
+       `tautline lane-role builder`), in the target or in any directory above it up to the top
+       of its checkout -- the marker is written once, at the top, and a session works from
+       wherever it last `cd`-ed to.
    Any other value, or no marker at all, is HUMAN. There is no third role.
 
 2. `board_config()` -- the product board's coordinates, read from the lean adapter's
@@ -41,11 +43,32 @@ def builder_role_active(target: Path | None = None, environ: Mapping[str, str] |
     if resolve_env(ROLE_ENV, environ=environ).strip().lower() == ROLE_BUILDER:
         return True
     root = Path(target) if target is not None else Path.cwd()
-    marker = root / ROLE_FILE
+    for directory in _marker_directories(root):
+        try:
+            if (directory / ROLE_FILE).read_text(encoding="utf-8").strip().lower() == ROLE_BUILDER:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _marker_directories(root: Path) -> list[Path]:
+    """Where a role marker for `root` may live: `root` and each directory above it, up to and
+    including the nearest one holding `.git` (the top of the checkout). A nested checkout is its
+    own lane, so the search never climbs past its own top. With no checkout above it at all, the
+    search climbs to the filesystem root: the marker is only ever written on purpose."""
     try:
-        return marker.read_text(encoding="utf-8").strip().lower() == ROLE_BUILDER
+        start = Path(os.path.abspath(root))
     except OSError:
-        return False
+        return [Path(root)]
+    chain = [start, *start.parents]
+    for depth, directory in enumerate(chain):
+        try:
+            if (directory / ".git").exists():
+                return chain[: depth + 1]
+        except OSError:
+            continue
+    return chain
 
 
 class BuilderConfigError(ValueError):
@@ -61,6 +84,7 @@ class BoardConfig:
     project_number: int
     status_field: str = "Status"
     type_field: str = "Item Type"
+    priority_field: str = "Priority"
     hidden_statuses: tuple[str, ...] = ("Done",)
     debt_label: str = "tech-debt"
 
@@ -74,7 +98,7 @@ class BoardConfig:
 
 
 REQUIRED_KEYS = ("owner", "projectNumber")
-OPTIONAL_KEYS = ("statusField", "typeField", "hiddenStatuses", "debtLabel")
+OPTIONAL_KEYS = ("statusField", "typeField", "priorityField", "hiddenStatuses", "debtLabel")
 
 
 def board_config_errors(cfg: dict | None) -> list[str]:
@@ -95,7 +119,7 @@ def board_config_errors(cfg: dict | None) -> list[str]:
         errors.append(f"`{CONFIG_KEY}.owner` must be a non-empty string")
     if "projectNumber" in block and (isinstance(block["projectNumber"], bool) or not isinstance(block["projectNumber"], int) or block["projectNumber"] < 1):
         errors.append(f"`{CONFIG_KEY}.projectNumber` must be a positive integer")
-    for key in ("statusField", "typeField", "debtLabel"):
+    for key in ("statusField", "typeField", "priorityField", "debtLabel"):
         if key in block and (not isinstance(block[key], str) or not block[key].strip()):
             errors.append(f"`{CONFIG_KEY}.{key}` must be a non-empty string")
     if "hiddenStatuses" in block and (
@@ -116,7 +140,8 @@ def board_config(cfg: dict | None) -> BoardConfig:
             "The builder GitHub verbs need a `builderGithub` block in .tautline.json:\n  "
             + "\n  ".join(errors)
             + '\nExample:\n  "builderGithub": {"owner": "<org>", "projectNumber": 5, '
-            '"statusField": "Status", "typeField": "Item Type", "hiddenStatuses": ["Done"], '
+            '"statusField": "Status", "typeField": "Item Type", "priorityField": "Priority", '
+            '"hiddenStatuses": ["Done"], '
             '"debtLabel": "tech-debt"}'
         )
     block = dict((cfg or {})[CONFIG_KEY])
@@ -126,6 +151,7 @@ def board_config(cfg: dict | None) -> BoardConfig:
         project_number=int(block["projectNumber"]),
         status_field=str(block.get("statusField") or "Status").strip(),
         type_field=str(block.get("typeField") or "Item Type").strip(),
+        priority_field=str(block.get("priorityField") or "Priority").strip(),
         hidden_statuses=tuple(block.get("hiddenStatuses", ["Done"])),
         debt_label=str(block.get("debtLabel") or "tech-debt").strip(),
     )

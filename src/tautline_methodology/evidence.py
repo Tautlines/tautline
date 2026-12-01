@@ -173,9 +173,11 @@ def _execute(root: Path, command: list[str]) -> tuple[int, bool]:
 
     def stop_group(signum: int) -> tuple[int, bool]:
         if process is not None:
+            # A group that is already gone is not an error. macOS answers EPERM rather than
+            # ESRCH when every process left in it is a zombie.
             try:
                 os.killpg(process.pid, signum)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=2)
@@ -185,7 +187,7 @@ def _execute(root: Path, command: list[str]) -> tuple[int, bool]:
             # pipes open. Always remove the remaining group, even if the leader was reaped.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=2)

@@ -67,7 +67,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence, TypedDict
 
 from tautline_methodology import jira_client, lean
 
@@ -136,6 +136,12 @@ _QUEUE_ROW = re.compile(r"^\s*\|(?P<cells>.*)\|\s*$")
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 #: Link text may contain escaped `]`, `[` and `|`, so it is "any escape, or any non-`]` non-`\`".
 _QUEUE_LINK = re.compile(r"\[(?P<title>(?:\\.|[^\]\\])*)\]\((?P<path>[^)]+)\)")
+#: A local item file's `Labels: a, b` line. The first one wins, so a later line quoted in the spec's
+#: prose cannot change what the item is tagged.
+#: `Labels: a, b`, as a spec writes it: bare, as a list bullet, or bolded either side of the colon.
+_LOCAL_LABELS_LINE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?labels(?:\*\*)?\s*:\s*(?:\*\*)?(?P<labels>.*)$", re.IGNORECASE
+)
 _SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 #: The characters a Markdown table row and a Markdown link give structural meaning to. A title is
 #: the user's words: it is escaped on the way in and unescaped on the way out, never rewritten.
@@ -225,11 +231,101 @@ class Item:
     body: str = ""
     state: str = READY
     url: str = ""
+    # What the board calls this item's tags, as the provider reported them. The seam does not
+    # interpret them beyond `is_design_standards_ignored`: a label is how a person tells the next
+    # build agent something no field of the item carries.
+    labels: tuple[str, ...] = ()
 
     def reference(self) -> str:
         """`id`, or `id (url)`. THE output form, so both halves are sanitised here."""
         ident = _safe(self.id, MAX_ID_CHARS)
         return f"{ident} ({_safe(self.url, 200)})" if self.url else ident
+
+
+# The tag an operator puts on an item when shipped work ignored a standing design standard. Spelt
+# the same in all three backlogs (a GitHub label, a Jira label, a `Labels:` line in a local item
+# file) and in methodology/design-standards.md, which owns the procedure it triggers.
+DESIGN_STANDARDS_IGNORED_LABEL = "design-standards-ignored"
+
+# Printed after `backlog take` and by the builder `issue show` / `board show` verbs for a labelled
+# item. One copy, so the three surfaces cannot tell the agent different things.
+DESIGN_STANDARDS_IGNORED_NOTICE = (
+    "design_standards_ignored: this item exists because a standing design standard was ignored.",
+    "design_standards_ignored: before building, do the root-cause analysis and Tautline standards "
+    "fix in `tautline standards` (\"When an item is labelled design-standards-ignored\"), then "
+    "fix the product.",
+)
+# Where the installation carries no design standards (the public release holds them back),
+# `tautline standards` prints only that none ship, so the notice must not send an agent there.
+DESIGN_STANDARDS_IGNORED_NOTICE_WITHOUT_STANDARDS = (
+    DESIGN_STANDARDS_IGNORED_NOTICE[0],
+    "design_standards_ignored: this installation carries no design standards; before building, "
+    "find why the standard was missed and fix that the way the project's own process says, then "
+    "fix the product.",
+)
+
+
+def design_standards_ignored_notice() -> tuple[str, ...]:
+    """The notice this installation can stand behind: the full procedure only where it ships."""
+    from tautline_methodology import lean
+
+    if lean.design_standards_shipped():
+        return DESIGN_STANDARDS_IGNORED_NOTICE
+    return DESIGN_STANDARDS_IGNORED_NOTICE_WITHOUT_STANDARDS
+
+
+def is_design_standards_ignored(labels: Iterable[str]) -> bool:
+    """Whether any label is `DESIGN_STANDARDS_IGNORED_LABEL`, ignoring case and padding -- people
+    type labels by hand and a board may fold their case."""
+    return any(label.strip().casefold() == DESIGN_STANDARDS_IGNORED_LABEL for label in labels)
+
+
+# The framework repository that holds `methodology/design-standards.md`. Step 3 of the procedure is
+# a pull request there; `issue close` records its URL from the item's thread (never a gate).
+DESIGN_STANDARDS_REPO_SLUG = "tautlines/tautline-dev"
+STANDARD_ID_RE = re.compile(r"\bDS-\d+\b", re.IGNORECASE)
+_ROOT_CAUSE_RE = re.compile(r"root[\s-]*cause|\bRCA\b", re.IGNORECASE)
+STANDARDS_PR_RE = re.compile(
+    r"https?://(?:www\.)?github\.com/" + re.escape(DESIGN_STANDARDS_REPO_SLUG) + r"/pull/\d+\b",
+    re.IGNORECASE,
+)
+
+
+class DesignStandardsRecord(TypedDict):
+    """What a `design-standards-ignored` item's thread records of the procedure (steps 1 to 4)."""
+
+    analysis: str | None
+    standards: list[str]
+    pull_request: str | None
+
+
+def design_standards_rca(comment_bodies: Iterable[str]) -> DesignStandardsRecord:
+    """What an item's thread records of the `design-standards-ignored` procedure, steps 1 to 4.
+
+    `analysis` is the first comment that says "root cause" (or "RCA") and names a standard by id
+    (`DS-N`), `standards` the ids that comment names, and `pull_request` the first framework pull
+    request URL in that comment or a later one -- a later one because a lane often cannot open the
+    PR and the orchestrator links it afterwards; not an earlier one, because a triage note citing
+    some other item's PR is not this item's fix. Any of the three may be empty; the caller decides
+    what that means. A patch file, a pushed branch or a quoted diff is not a pull request and does
+    not count. This reads presence, not merge state, and it is a regex: a comment that says there
+    is no root cause yet still counts if it names a standard. The stderr notice tells a lane what
+    to write, and the person reading the thread sees the words."""
+    analysis: str | None = None
+    standards: list[str] = []
+    pull_request: str | None = None
+    for body in comment_bodies:
+        text = str(body or "")
+        if analysis is None and _ROOT_CAUSE_RE.search(text):
+            ids = STANDARD_ID_RE.findall(text)
+            if ids:
+                analysis = text
+                standards = sorted({i.upper() for i in ids}, key=lambda s: int(s[3:]))
+        if analysis is not None and pull_request is None:
+            hit = STANDARDS_PR_RE.search(text)
+            if hit:
+                pull_request = hit.group(0)
+    return DesignStandardsRecord(analysis=analysis, standards=standards, pull_request=pull_request)
 
 
 class BacklogProvider(abc.ABC):
@@ -517,6 +613,30 @@ REFERENCE_GRAMMAR: dict[str, ReferenceGrammar] = {
 # --------------------------------------------------------------------------------------------
 
 
+def local_labels(body: str) -> tuple[str, ...]:
+    """The labels a local item file declares: comma-separated, trimmed, blanks dropped.
+
+    Read from the file's HEADER only -- the lines before its first `##` section, outside fenced
+    code -- and the first matching line wins. A spec that quotes `labels: x` in an example block
+    or a later section is describing a label, not wearing one, and reading it there would put an
+    RCA notice on an item nobody tagged.
+    """
+    fenced = False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if line.startswith("## "):
+            break
+        match = _LOCAL_LABELS_LINE.match(line)
+        if match:
+            parts = (part.strip() for part in match.group("labels").split(","))
+            return tuple(label for label in parts if label)
+    return ()
+
+
 def slugify(title: str) -> str:
     slug = _SLUG_STRIP.sub("-", title.strip().lower()).strip("-")
     return slug[:60].rstrip("-") or "item"
@@ -692,6 +812,7 @@ class LocalBacklog(BacklogProvider):
             title=row["title"] or Path(row["path"]).stem,
             body=body,
             state=self._state_of(row["path"]),
+            labels=local_labels(body),
         )
 
     def _find(self, rows: Sequence[dict], item_id: str) -> int:
@@ -727,15 +848,15 @@ class LocalBacklog(BacklogProvider):
         text = self._prepare(rows)
         spec = self.base / relative
         spec.parent.mkdir(parents=True, exist_ok=True)
-        spec.write_text(
-            f"# {title}\n\n{body.strip()}\n" if body.strip() else f"# {title}\n", encoding="utf-8"
-        )
+        content = f"# {title}\n\n{body.strip()}\n" if body.strip() else f"# {title}\n"
+        spec.write_text(content, encoding="utf-8")
         try:
             self._commit(text)
         except OSError:
             spec.unlink(missing_ok=True)
             raise
-        return Item(id=slug, title=title, body=body, state=READY)
+        # Labels from the text WRITTEN, so `add` reports what `list` will read back.
+        return Item(id=slug, title=title, body=body, state=READY, labels=local_labels(content))
 
     def _move(self, item_id: str | None, to_state: str) -> Item:
         rows = self._rows()
@@ -775,11 +896,13 @@ class LocalBacklog(BacklogProvider):
                 f"{item_id} was recorded as {to_state} but {destination} is not there. The queue "
                 "file and the filesystem disagree; check both before continuing."
             )
+        moved_body = destination.read_text(encoding="utf-8")
         return Item(
             id=item_id,
             title=row["title"],
-            body=destination.read_text(encoding="utf-8"),
+            body=moved_body,
             state=to_state,
+            labels=local_labels(moved_body),
         )
 
     def take(self, item_id: str | None = None) -> Item:
@@ -1023,6 +1146,7 @@ class GitHubBacklog(BacklogProvider):
             body=str(payload.get("body") or ""),
             state=state,
             url=str(payload.get("html_url") or ""),
+            labels=tuple(sorted(labels - {""})),
         )
 
     def list(self) -> Sequence[Item]:
@@ -1231,12 +1355,17 @@ class JiraBacklog(BacklogProvider):
         key_name = (category or {}).get("key") if isinstance(category, dict) else None
         state = {"done": DONE, "indeterminate": IN_PROGRESS}.get(str(key_name or "new"), READY)
         key = str(payload.get("key") or "")
+        raw_labels = fields.get("labels")
+        labels = tuple(
+            label for label in (raw_labels if isinstance(raw_labels, list) else []) if isinstance(label, str) and label
+        )
         return Item(
             id=key,
             title=str(fields.get("summary") or ""),
             body=_adf_text(fields.get("description")),
             state=state,
             url=f"{self.site}/browse/{_seg(key)}" if key else "",
+            labels=labels,
         )
 
     def _jql(self) -> str:
@@ -1316,7 +1445,7 @@ class JiraBacklog(BacklogProvider):
         params = {
             "jql": self._jql(),
             "maxResults": str(JIRA_PAGE_SIZE),
-            "fields": "summary,description,status",
+            "fields": "summary,description,status,labels",
         }
         if self.board:
             issues = self._paged_offset(
@@ -1444,7 +1573,7 @@ class JiraBacklog(BacklogProvider):
         payload = self._call(
             self.client.get,
             f"/rest/api/3/issue/{_seg(key)}",
-            {"fields": "summary,description,status"},
+            {"fields": "summary,description,status,labels"},
         )
         if not isinstance(payload, dict):
             raise BacklogError(f"Jira did not return issue {key}.")
@@ -1508,10 +1637,16 @@ NO_CONFIG = (
 )
 
 
+def _title_with_marker(item: Item) -> str:
+    # The marker goes on AFTER the title is capped, so a long title can never push it off the line.
+    title = _safe(item.title, 88)
+    return f"[{DESIGN_STANDARDS_IGNORED_LABEL}] {title}" if is_design_standards_ignored(item.labels) else title
+
+
 def _table(items: Sequence[Item]) -> list[str]:
     if not items:
         return ["(the queue is empty)"]
-    rows = [(_safe(item.id, MAX_ID_CHARS), item.state, _safe(item.title, 88)) for item in items]
+    rows = [(_safe(item.id, MAX_ID_CHARS), item.state, _title_with_marker(item)) for item in items]
     width = max(len(ident) for ident, _state, _title in rows)
     return [f"{ident:<{width}}  {state:<11}  {title}" for ident, state, title in rows]
 
@@ -1575,6 +1710,9 @@ def backlog_command(args: argparse.Namespace) -> int:
             "Put that line in your PR's title or body -- it is how the PR is traced back to "
             "this item."
         )
+        if is_design_standards_ignored(item.labels):
+            for line in design_standards_ignored_notice():
+                print(line)
     return 0
 
 

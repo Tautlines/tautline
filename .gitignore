@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .coverage
+# A coverage run with parallel workers writes one data file per process beside it while it runs.
+.coverage.*
 htmlcov/
 .ai-runs/
 .ai-work/

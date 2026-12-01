@@ -39,12 +39,15 @@ EXAMPLE_ADAPTER = REPO_ROOT / "adapters" / "projects" / "example-saas.json"
 # Deliberately pinned to the deployed public version while recovering from demolition. Update
 # only when a newer public release becomes the supported migration baseline, not on every merge.
 # Resolve by VERSION rather than a private commit SHA: exported public history has different IDs.
-RUNTIME_BASELINE_VERSION = "0.150.0"
+RUNTIME_BASELINE_VERSION = "0.150.1"
 
-# The adapter budget the lean profile exists to hold. `render_lean_adapter` targets 2048; this is
-# the gate's slightly looser ceiling, so a few bytes of a longer project name is not a release
-# blocker but a return to the 16KB instruction file is.
-ADAPTER_CEILING_BYTES = 2560
+# The adapter budget the lean profile exists to hold. `render_lean_adapter` refuses anything over
+# `lean.LEAN_ADAPTER_MAX_BYTES` (2927 since the bug-test-gap line was scoped to P0/P1; 2048
+# originally); this is the gate's slightly looser ceiling, so a few bytes of a longer project name
+# is not a release blocker but a return to the 16KB instruction file is. Raised 2560 -> 2834 with
+# that line and 2834 -> 2942 when it was scoped, the same 15 bytes above the cap each time, so the
+# ceiling stays the looser of the two.
+ADAPTER_CEILING_BYTES = 2942
 
 # Present in the heavyweight adapter, and absent from the lean one by construction. Asserting on
 # these is what stops "slim ran and reported success" from passing while the ceremony survives.

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   audit:
-    # Local hardware, on operator instruction 2026-08-02 ("no more billed hosted runs"). This
+    # Local hardware, on operator instruction 2026-08-02 (no run billed on hosted runners). This
     # supersedes the earlier call to leave it hosted on the grounds that it was cheap enough not to
     # bother -- the instruction is categorical, not a cost threshold.
     #

@@ -9,7 +9,9 @@ services you connect have their own data handling policies.
 Project configuration and generated agent instructions live in your checkout. Optional
 handoffs contain session context. Shared work manifests contain goals, paths, dependencies,
 blockers, and agent/worktree identity. Evidence receipts describe a command, its result, and
-code identity. Decisions and inbox answers can include operator-provided text.
+code identity. Decisions and inbox answers can include operator-provided text. A
+[Build Heartbeat](docs/reference/build-heartbeat.md), if you set one up, keeps a plain-language
+journal and a record of each run in a state folder you choose.
 
 Treat these records as project data. Access is governed by the filesystem and repository
 permissions where they reside. Coordination is local by default. Projects that configure
@@ -27,14 +29,17 @@ collection or sanitized-instrumentation publisher is part of the current product
 | Jira | Configured backlog queries and updates reach your Jira Cloud site. |
 | Checkout updates | Git fetch/update operations contact the configured framework remote; trust policy controls which code can become active. |
 | Registry and release checks | Package/version requests contact PyPI, npm, or GitHub. |
+| Build Heartbeat chat mirror (opt-in) | When you give a product's heartbeat a Google Chat webhook, the text of each journal entry meant for the team is posted to that space. Without a webhook the journal stays on disk. The webhook address is a credential kept in its own owner-only file. |
 | Commands you run | A test or proof command may contact services or print data according to that command's behavior; Tautline does not sandbox it. |
 
 Local work status, evidence status, and local health do not need network access. With shared
 Git coordination enabled, startup and work status/pickup refresh expired cached data, and work
 mutations attempt to publish it, within a bounded time budget. `work status --no-sync` reads
 only the local cache; offline failures retain pending updates and report uncertainty. Remote health
-facts are explicitly requested with `--remote`. There is no current automated Google Chat,
-S3 recap, session-journal, or instrumentation publishing workflow.
+facts are explicitly requested with `--remote`. The Build Heartbeat chat mirror above is the
+only journal or chat publishing, and only when you configure it; there is no S3 recap or
+instrumentation publishing workflow. A Build Heartbeat portal, which would receive journal and
+run details from enrolled computers, is not part of this release.
 
 Credentials come from local environment/configuration or your authentication tooling. Never
 commit tokens, private keys, or customer data. Review command arguments and logs before

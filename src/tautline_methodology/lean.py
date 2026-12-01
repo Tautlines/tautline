@@ -4,7 +4,7 @@ and `tautline init`.
 Adopted 2026-08-28 after the process-bankruptcy audit. The framework used to render a ~16KB
 instruction file per project and a ~25KB `.tautline.json` describing plan manifests, review-round
 budgets, board sync, journals, guard registries and session-start directive walls. This module is
-the whole replacement: a config with four required keys, an adapter under 2KB, and two commands
+the whole replacement: a config with four required keys, an adapter under 3KB, and two commands
 that get a project onto it -- `slim` moves one from the old world without losing a byte of
 history, `init` writes the first adapter for a project that never had one.
 
@@ -27,8 +27,10 @@ to outlive the monolith.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,6 +38,7 @@ import time
 from pathlib import Path
 
 from tautline_methodology import builder
+from tautline_methodology.util import write_text_atomic
 
 LEAN_SCHEMA_VERSION = "lean-1"
 
@@ -72,7 +75,34 @@ LEAN_ADAPTER_MARKER = "<!-- tautline-lean-adapter: lean-1 -->"
 # `render_lean_adapter`'s own check after the trim loop is the authoritative backstop -- several
 # fields near their individual caps can still sum past LEAN_ADAPTER_MAX_BYTES, so a render that is
 # STILL over budget once there is nothing left to trim refuses outright rather than shipping it.
-LEAN_ADAPTER_MAX_BYTES = 2048
+#
+# RAISED 2048 -> 2176 for DESIGN_STANDARDS_LINE (~91 bytes wherever the standards ship, the case
+# the cap is sized for). The alternative was lowering the per-field caps below, which turns a
+# schema-valid deployed `.tautline.json` into a refused one on upgrade; raising the ceiling
+# refuses nothing that was valid before. 128 bytes, not 91: the maximal-config margin test wants
+# MINIMUM_MAXIMAL_CONFIG_MARGIN of slack on top.
+#
+# RAISED 2176 -> 2336 for the host-memory WORKING_STYLE line (114 unconditional bytes) plus the
+# 26 bytes WORK_COORDINATION_LINE grew to name `--goal` for heavy runs. 160, not 140: the field
+# caps count CHARACTERS and this cap counts BYTES, so a schema-valid CJK project name renders ~70
+# bytes heavier than the ASCII maximal case (2238 ASCII, ~2308 CJK, claude/local), and a raise
+# smaller than what the lines add would refuse on upgrade a config that was valid before -- see
+# test_a_multibyte_maximal_config_that_fit_under_the_old_cap_still_renders. Same reasoning as
+# before: raise, never lower a field cap.
+#
+# RAISED 2336 -> 2545 for MERGE_BATCHING_LINE (209 unconditional bytes: the line, its bullet and
+# newline). Exactly the delta this time: the multibyte maximal-config test now pins the CJK case,
+# so every margin stays what it was before the line existed.
+#
+# RAISED 2545 -> 2819 for BUG_TEST_GAP_LINE (274 unconditional bytes: the line, its bullet and
+# newline). Exactly the delta again, for the same reason: every margin stays what it was. The line
+# is long because a deployed project reads the adapter and not the canon: a shorter line that
+# left the gap classes to canon rule 11 could be satisfied with "no test covered this".
+#
+# RAISED 2819 -> 2927 when the same line was scoped to P0/P1 escapes (operator, 2026-11-29): 108
+# more bytes (the line went 271 -> 379: "ranked P0/P1" and the unranked-project reading, which
+# names data corruption as well as loss). Exactly the delta once more.
+LEAN_ADAPTER_MAX_BYTES = 2927
 
 # Track G: cap-overflow fix. Sane per-field ceilings for the free-text lean-config fields that feed
 # the render. Not ONLY about catching one pathological field early (an accidentally pasted
@@ -104,17 +134,19 @@ LEAN_REVIEW_MAX_CHARS = 75
 LEAN_UPGRADE_TEST_MAX_CHARS = 30
 
 LEGACY_REVIEW_NORM = "One adversarial review before merge; fix Critical/P1; merge."
-DEFAULT_REVIEW_NORM = "Fresh-context adversarial self-review, then one different-model review."
+SEQUENTIAL_REVIEW_NORM = "Fresh-context adversarial self-review, then one different-model review."
+DEFAULT_REVIEW_NORM = "Adversarial self-review and different-model review; parallel allowed."
 CORE_REVIEW_NORM = (
-    "Before merge: one fresh-context adversarial self-review (same model), then one independent "
-    "fresh-context review by a different model family. Fix Critical/P1; name models in PR. "
+    "Before merge: independent fresh-context reviews, parallel allowed: "
+    "1 adversarial self-review (same model), 1 different-model-family review. "
+    "Fix Critical/P1; PR: name models. "
     "No review loops."
 )
 
 # The six process norms, condensed from the adopted lean canon. Prose, not configuration: there is
 # no key that turns one of these off, because turning one off is a conversation, not a toggle.
 PROCESS_NORMS = (
-    "Take the top backlog item; specs are one page.",
+    "Pull by priority, top tier as a batch, then board order. Specs: one page.",
     "Failing test first; small diffs.",
     CORE_REVIEW_NORM,
     "Never commit secrets or customer data.",
@@ -140,17 +172,81 @@ WORKING_STYLE_LINES = (
     "no menus.",
     "Use subagents for independent work; smaller models where suitable.",
     "Verify and read results before claiming success.",
+    # Operator directive 2026-10-23: the host is shared and finite. Several lanes each fanning out
+    # and running the full gate at once has meant swap, slowdowns and kernel panics. A working-
+    # style line, not a product one: it is about how a session runs. It names no command: the
+    # lane channel (`tautline work update`) only exists when coordination is on, and
+    # WORK_COORDINATION_LINE says how to use it for heavy runs in exactly that case.
+    "Mind host memory; avoid kernel panics and slowdowns: stagger heavy runs, cap parallel "
+    "subagents, tell other lanes.",
+)
+
+# Rendered for every project wherever this installation carries the standards, so a build agent
+# reaches them from the one file it always reads. It is a pointer, not the standards: the text
+# lives in methodology/design-standards.md and `tautline standards` prints it, so the adapter stays
+# under LEAN_ADAPTER_MAX_BYTES and a standard changes in one place. Not in WORKING_STYLE_LINES: the
+# goal skill treats that block as the autonomy norms, and this is a product-quality one.
+DESIGN_STANDARDS_LINE = (
+    "Screens meet `tautline standards`; `design-standards-ignored`: RCA, fix standards first."
+)
+
+# The same file as cli.DESIGN_STANDARDS_PATH (this module does not import cli). The public release
+# holds it back -- one owner's standards (operator, 2026-12-01) -- so a public install renders no
+# pointer, while an install from the development repository keeps it and its adapters unchanged.
+DESIGN_STANDARDS_PATH = Path(__file__).resolve().parents[2] / "methodology" / "design-standards.md"
+
+
+def design_standards_shipped() -> bool:
+    """Whether this installation carries the design standards. Reads the module attribute at call
+    time so a test can repoint it; a path that cannot even be checked counts as not shipped."""
+    try:
+        return DESIGN_STANDARDS_PATH.exists()
+    except OSError:
+        return False
+
+
+# Operator directive 2026-10-27: sessions queue ten green PRs and merge them one at a time, each
+# waiting for its own gate run -- eight hours and more of wall-clock for work finished in one,
+# without once weighing a batch. "Small diffs" and "merged or armed to merge" are both satisfied
+# by serial landing, so that is what every agent did. Rendered unconditionally, and a process
+# norm rather than a working-style one: it is about how work lands, not how a session runs. Not
+# in PROCESS_NORMS: that tuple is the six-norm canon the tests and docs count by number. No hook
+# enforces it (a control for a judgment call would not pay its rent); the agent holding several
+# ready PRs makes the call, every time.
+MERGE_BATCHING_LINE = (
+    "Land ready PRs as a batch, not one at a time: roll several green, reviewed PRs into one "
+    "roll-up PR (or a merge queue that batches), run the gate once, merge the lot; landing one "
+    "alone needs a stated reason."
+)
+
+# Operator directive 2026-11-28: a product with a test suite shipped bugs in its core flow (placing
+# an order) while the suite stayed green, and no fix said why. A fix that does not say why the
+# tests missed the bug leaves the gap that let it through, and the next bug of the same kind,
+# exactly where they were. Rendered unconditionally, and a process norm rather than a working-
+# style one: it is about what a fix must carry, not how a session runs. Not in PROCESS_NORMS:
+# that tuple is the six-norm canon the tests and docs count by number. Operator-directed; it
+# extends canon rule 7's "incidents are answered with a test" and adds no hook and no gate.
+# "Escaped" is the trigger: a bug in merged or shipped behaviour, one the gate let through, not a defect a reviewer catches before merge. The six gap classes are
+# IN the line, not only in canon rule 11, because the generated adapter never names the canon
+# and a deployed project's agent reads nothing else.
+BUG_TEST_GAP_LINE = (
+    "Every escaped bug ranked P0/P1 (unranked project: one that breaks a core flow, loses or "
+    "corrupts data, or is a security hole): read the tests that should have caught it; tell the "
+    "reporter and the PR "
+    "which gap let it through, with evidence (no test, proxy assertion, mock past the break, not "
+    "gated, non-blocking, unlike production); close that gap test-first; check sibling flows."
 )
 
 WORK_COORDINATION_LINE = (
     "Use `tautline work`: `status` on wake/resume and before new work; "
-    "`declare` before edits; `update` on scope changes; `finish` or `abandon` to retire scope."
+    "`declare` before edits; `update` on scope changes and heavy runs (`--goal`); "
+    "`finish` or `abandon` to retire scope."
 )
 
 
 # Track H: continuity handoffs. One file, latest wins -- see docs/reference/handoffs.md for the
-# template. The path is scratch (LEGACY_SCRATCH_ROOT_DIRS below), so it is never archived by
-# `slim` and is expected to be gitignored, not committed.
+# template. The path is scratch, usually gitignored, and `slim` never archives it (LIVE_SCRATCH_DIRS
+# below), tracked or not.
 HANDOFF_RELPATH = ".ai-continuity/HANDOFF.md"
 
 # The two process-norm bullets a project buys by turning `handoffs` on. Not in PROCESS_NORMS
@@ -217,12 +313,17 @@ LEGACY_HISTORY_ROOT_DIRS = (
 # Bulk runtime SCRATCH. Archived only when git tracks something inside it. These are gitignored lane
 # state on a real machine, and moving ignored files under `docs/` un-ignores them -- turning a
 # migration into a commit of whatever lane junk happened to be on disk. There is no history in them
-# to preserve, and after the migration nothing writes them again.
+# to preserve, and after the migration nothing writes them again. The exception is
+# `.ai-continuity`, which stays live: see LIVE_SCRATCH_DIRS.
 LEGACY_SCRATCH_ROOT_DIRS = (
     ".ai-runs",
     ".ai-work",
     ".ai-continuity",
 )
+
+# The scratch directories agents keep writing to after the migration. Never archived, whether or
+# not git tracks them; reported as left in place.
+LIVE_SCRATCH_DIRS = (".ai-continuity",)
 
 # The hand-authored 1.x adapter sources, in preference order. Read as a FALLBACK when the rendered
 # root marker is missing, so a project that only ever kept its source is still migrable.
@@ -451,7 +552,7 @@ def lean_config_errors(data: object) -> list[str]:
         errors.extend(builder.board_config_errors(data))
     sections = (
         ("security", {"secretScan", "customerDataScan"}),
-        ("release", {"batched", "upgradePathTest"}),
+        ("release", {"batched", "upgradePathTest", "protectedBranches", "workflows"}),
     )
     for key, subkeys in sections:
         if key in data:
@@ -463,6 +564,30 @@ def lean_config_errors(data: object) -> list[str]:
                 errors.append(f"{key}: unknown property {sub!r}")
     release = data.get("release")
     if isinstance(release, dict):
+        # The builder guard's protected-release-branch rule (builder_guard.ReleasePolicy): branches
+        # a builder lane may never release to, and the workflows that release them.
+        for key in ("protectedBranches", "workflows"):
+            if key not in release:
+                continue
+            names = release[key]
+            if not isinstance(names, list) or not names or any(
+                not isinstance(name, str) or not name.strip() for name in names
+            ):
+                errors.append(f"release.{key}: expected a non-empty list of non-empty strings")
+            elif key == "protectedBranches":
+                for name in names:
+                    # `refs/heads/x` and `heads/x` mean the branch `x`; a remote-tracking name
+                    # (`origin/x`, `refs/remotes/...`) is not a branch anyone can push to.
+                    branch = name.removeprefix("refs/heads/").removeprefix("heads/")
+                    if name.startswith(("origin/", "refs/remotes/", "remotes/", "refs/tags/")):
+                        errors.append(
+                            f"release.protectedBranches: {name!r} is a remote-tracking or tag "
+                            "name; name the branch itself"
+                        )
+                    elif not re.fullmatch(WORK_BRANCH_PATTERN, branch):
+                        errors.append(
+                            f"release.protectedBranches: {name!r} is not a valid Git branch name"
+                        )
         upgrade_test = release.get("upgradePathTest")
         if isinstance(upgrade_test, str) and len(upgrade_test) > LEAN_UPGRADE_TEST_MAX_CHARS:
             errors.append(
@@ -602,14 +727,19 @@ def _adapter_body(cfg: dict, agent: str, *, rules: list[str], dropped: int) -> s
         lines.append("## Project rules")
         lines.extend(f"- {rule}" for rule in rules)
         if dropped and rules:
+            # Where they live is `.tautline.json` on every path (init and slim both keep
+            # `projectRules` there); the history archive exists only after a `slim` migration, so
+            # naming it here sent agents to a directory a fresh project never has.
             lines.append(
-                f"- ({dropped} further project rule(s) preserved in `{ARCHIVE_DIRNAME}/` -- "
-                "move the ones that still matter up into this list.)"
+                f"- ({dropped} further project rule(s) omitted for the size cap; kept in "
+                "`.tautline.json` under projectRules -- move the ones that still matter up into "
+                "this list.)"
             )
         elif dropped:
             lines.append(
-                f"- all {dropped} project rule(s) omitted for the size cap; preserved in "
-                f"`{ARCHIVE_DIRNAME}/` -- move the ones that still matter into this file by hand."
+                f"- all {dropped} project rule(s) omitted for the size cap; kept in "
+                "`.tautline.json` under projectRules -- move the ones that still matter into "
+                "this file by hand."
             )
         lines.append("")
 
@@ -619,9 +749,14 @@ def _adapter_body(cfg: dict, agent: str, *, rules: list[str], dropped: int) -> s
             lines.append(f"- {norm[:-1]} (`{upgrade_test}` proves the transition).")
             continue
         lines.append(f"- {norm}")
-    if review_norm not in (DEFAULT_REVIEW_NORM, LEGACY_REVIEW_NORM):
+    if review_norm not in (DEFAULT_REVIEW_NORM, LEGACY_REVIEW_NORM, SEQUENTIAL_REVIEW_NORM):
         lines.append(f"- Review focus: {review_norm}")
+    # Right after the review norm it qualifies: reviewed PRs land together, not one by one.
+    lines.append(f"- {MERGE_BATCHING_LINE}")
     lines.extend(f"- {line}" for line in WORKING_STYLE_LINES)
+    if design_standards_shipped():
+        lines.append(f"- {DESIGN_STANDARDS_LINE}")
+    lines.append(f"- {BUG_TEST_GAP_LINE}")
     coordination = cfg.get("workCoordination")
     if coordination is True or (
         isinstance(coordination, dict) and coordination.get("backend") == "git"
@@ -634,6 +769,10 @@ def _adapter_body(cfg: dict, agent: str, *, rules: list[str], dropped: int) -> s
     if backlog_line:
         lines.append(backlog_line)
         lines.append("")
+    # Kept in every generated file, including a fresh project's, where the directory does not
+    # exist yet: in a project `slim` migrated it is what tells an agent the archived plans and
+    # ledgers are history, not instructions, and this renderer cannot see which kind of project
+    # it is writing for. Emitting it only where the archive exists needs the project path here.
     lines.append(
         f"Read-only history: `{ARCHIVE_DIRNAME}/`; not authority."
     )
@@ -700,7 +839,23 @@ def _budget_contributors(cfg: dict) -> list[tuple[str, int]]:
 
 
 def render_lean_adapter(cfg: dict, *, agent: str = "Claude") -> str:
-    """Render the thin instruction file for one runtime.
+    """Render the thin instruction file for one runtime. See `_render_with_trim`."""
+    return _render_with_trim(cfg, agent)[0]
+
+
+def trimmed_rule_count(cfg: dict) -> int:
+    """How many project rules the rendered instruction files leave out for the size cap -- the
+    larger of the two runtimes' counts. The render itself only returns text, so `init` and `slim`
+    ask here to tell the user a rule they wrote is not in the file an agent reads. A render that
+    fails the budget outright trims nothing (it raises), so that case counts as zero."""
+    try:
+        return max(_render_with_trim(cfg, agent)[1] for agent in ("Claude", "Codex"))
+    except LeanAdapterBudgetExceeded:
+        return 0
+
+
+def _render_with_trim(cfg: dict, agent: str) -> tuple[str, int]:
+    """Render the thin instruction file for one runtime. Returns (text, dropped rule count).
 
     Stays under `LEAN_ADAPTER_MAX_BYTES` by dropping project rules from the END of the list and
     saying how many it dropped and where they still live. The alternative -- silently truncating
@@ -735,7 +890,15 @@ def render_lean_adapter(cfg: dict, *, agent: str = "Claude") -> str:
             f"with {rule_note}. Longest contributing field(s): {named}. Shorten one of these and "
             "try again."
         )
-    return text
+    return text, dropped
+
+
+def _trimmed_rules_message(count: int) -> str:
+    return (
+        f"{count} project rule(s) did not fit the size cap and are NOT in CLAUDE.md/AGENTS.md; "
+        "they are still in .tautline.json under projectRules -- shorten or merge rules so the "
+        "ones that matter fit"
+    )
 
 
 def lean_adapter_files(cfg: dict) -> dict[str, str]:
@@ -927,10 +1090,11 @@ def _candidate_artifact_paths(target: Path, legacy: dict) -> tuple[list[Path], l
 
       * process HISTORY -- plan directories, review ledgers, iteration reviews, the 1.x adapter
         source -- is archived either way. An untracked review ledger is still a record.
-      * bulk runtime SCRATCH (`.ai-work/`, `.ai-runs/`, `.ai-continuity/`) is left in place unless
-        git tracks something inside it. Those are gitignored lane state on a real machine, and
-        moving ignored files under `docs/` un-ignores them, turning a migration into a commit of
-        whatever junk was on disk. Nothing writes them after the migration.
+      * bulk runtime SCRATCH (`.ai-work/`, `.ai-runs/`) is left in place unless git tracks
+        something inside it. Those are gitignored lane state on a real machine, and moving
+        ignored files under `docs/` un-ignores them, turning a migration into a commit of
+        whatever junk was on disk. Nothing writes them after the migration. `.ai-continuity/`
+        (the handoff) is always left in place: agents keep writing it.
     """
     history: list[Path] = []
     scratch: list[Path] = []
@@ -998,12 +1162,20 @@ def _candidate_artifact_paths(target: Path, legacy: dict) -> tuple[list[Path], l
 
     to_archive = prune(history)
     scratch = prune(scratch)
+    # The handoff directory is a LIVE path: agents write `.ai-continuity/HANDOFF.md` after the
+    # migration (and on an already-lean project), so it is never archived, tracked or not.
+    def is_live(path: Path) -> bool:
+        return path.relative_to(resolved_target).as_posix() in LIVE_SCRATCH_DIRS
+
+    live = [path for path in scratch if is_live(path)]
+    scratch = [path for path in scratch if not is_live(path)]
     if is_git_repo(target):
         to_archive += [path for path in scratch if _tracks_anything(target, path)]
         left = [path for path in scratch if not _tracks_anything(target, path)]
     else:
         to_archive += scratch
         left = []
+    left += live
     return sorted(set(to_archive)), sorted(set(left)), notes
 
 
@@ -1302,6 +1474,9 @@ def slim_project(
         # exits nonzero and the FAILED section names the field to shorten.
         result.failed.append(str(exc))
         adapter_files = {}
+    trimmed = trimmed_rule_count(lean_cfg)
+    if trimmed:
+        result.notes.append(_trimmed_rules_message(trimmed))
     for rel, content in adapter_files.items():
         dest = target / rel
         current = dest.read_text(encoding="utf-8") if dest.is_file() else None
@@ -1333,6 +1508,12 @@ def slim_project(
     return result
 
 
+def _keep_line(rel: str) -> str:
+    if rel in LIVE_SCRATCH_DIRS:
+        return f"  keep      {rel} (agents keep writing it; slim never moves it)"
+    return f"  keep      {rel} (untracked lane scratch; nothing writes it now)"
+
+
 def format_slim_summary(target: Path, result: SlimResult, *, dry_run: bool) -> list[str]:
     prefix = "would " if dry_run else ""
     lines = [f"TAUTLINE SLIM - {target}" + ("  [dry-run: nothing was changed]" if dry_run else "")]
@@ -1340,7 +1521,7 @@ def format_slim_summary(target: Path, result: SlimResult, *, dry_run: bool) -> l
         lines.append("  already lean - no changes")
         lines.append("  (running slim again is a no-op by design)")
         for rel in result.left_in_place:
-            lines.append(f"  keep      {rel} (untracked lane scratch; nothing writes it now)")
+            lines.append(_keep_line(rel))
         lines.append(f"  next      {PLUGIN_ENABLEMENT_HINT}")
         lines.extend(_failure_lines(result))
         return lines
@@ -1363,7 +1544,7 @@ def format_slim_summary(target: Path, result: SlimResult, *, dry_run: bool) -> l
             "review the proposal and move it into place yourself)"
         )
     for rel in result.left_in_place:
-        lines.append(f"  keep      {rel} (untracked lane scratch; nothing writes it now)")
+        lines.append(_keep_line(rel))
     for note in result.notes:
         lines.append(f"  note      {note}")
     lines.append("")
@@ -1561,14 +1742,17 @@ def _default_project_name(target: Path, existing: dict | None) -> str:
         name = (existing.get("project") or {}).get("name")
         if isinstance(name, str) and name.strip():
             return name.strip()
-    return target.resolve().name or "project"
+    # A long directory name must not make the very first `init --yes` write an over-cap name.
+    return target.resolve().name[:LEAN_PROJECT_NAME_MAX_CHARS].strip() or "project"
 
 
 # Same two patterns `gitutil.infer_repo_slug` uses. Not imported from there: this module does not
 # depend on the rest of the package (see the module docstring), and the pattern is three lines.
+# A repository name may contain dots (`socket.io`), so it runs to the end of the remote less an
+# optional `.git` and trailing slash, rather than stopping at the first dot.
 _REPO_SLUG_PATTERNS = (
-    re.compile(r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/.]+)(?:\.git)?$"),
-    re.compile(r"(?P<owner>[^/:]+)/(?P<repo>[^/.]+)(?:\.git)?$"),
+    re.compile(r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$"),
+    re.compile(r"(?P<owner>[^/:]+)/(?P<repo>[^/]+?)(?:\.git)?/?$"),
 )
 
 
@@ -1587,16 +1771,46 @@ def _default_repo(target: Path, existing: dict | None) -> str:
     return ""
 
 
-def _default_branch(target: Path, existing: dict | None) -> str:
+def _local_branches(target: Path) -> list[str]:
+    out = _init_git(target, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    return [line for line in out.splitlines() if line]
+
+
+def _guess_integration_branch(target: Path, existing: dict | None) -> tuple[str, bool]:
+    """The integration branch to offer, and whether it is only a guess (nothing in the repository
+    or the config says so)."""
     if existing:
         branch = existing.get("integrationBranch")
         if isinstance(branch, str) and branch.strip():
-            return branch.strip()
+            return branch.strip(), False
     head_ref = _init_git(target, "symbolic-ref", "refs/remotes/origin/HEAD")
     prefix = "refs/remotes/origin/"
     if head_ref.startswith(prefix):
-        return head_ref[len(prefix) :]
-    return _init_git(target, "branch", "--show-current") or DEFAULT_INTEGRATION_BRANCH
+        return head_ref[len(prefix) :], False
+    # `origin/HEAD` is only set by `git clone`. Never fall back to whatever branch happens to be
+    # checked out: on a feature branch that would record the feature branch as the integration
+    # branch every agent is told to base PRs on. Prefer a trunk-named branch that exists.
+    configured = _init_git(target, "config", "--get", "init.defaultBranch")
+    for name in (configured, DEFAULT_INTEGRATION_BRANCH, "master"):
+        if not name:
+            continue
+        for ref in (f"refs/heads/{name}", f"refs/remotes/origin/{name}"):
+            if _git(target, "show-ref", "--verify", "--quiet", ref).returncode == 0:
+                return name, False
+    if is_git_repo(target):
+        # A repository with no commit has no branch yet; the one HEAD names is the one it will get.
+        if _git(target, "rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+            unborn = _init_git(target, "symbolic-ref", "--short", "HEAD")
+            if unborn:
+                return unborn, False
+        branches = _local_branches(target)
+        if len(branches) == 1:
+            return branches[0], False
+    return configured or DEFAULT_INTEGRATION_BRANCH, True
+
+
+def _default_branch(target: Path, existing: dict | None) -> str:
+    return _guess_integration_branch(target, existing)[0]
 
 
 def _default_test_command(target: Path, existing: dict | None) -> str:
@@ -1615,7 +1829,9 @@ def _default_backlog(existing: dict | None) -> dict:
 
 def _default_rules(existing: dict | None) -> list[str]:
     if existing and isinstance(existing.get("projectRules"), list):
-        return [str(rule).strip() for rule in existing["projectRules"] if str(rule).strip()][:3]
+        # All of them: the schema has no count cap, only the interview does, and cutting an
+        # existing project's 4th rule on a `--force` re-run would drop it without a word.
+        return [str(rule).strip() for rule in existing["projectRules"] if str(rule).strip()]
     return []
 
 
@@ -1734,9 +1950,27 @@ def _run_interview(target: Path, flags: argparse.Namespace, existing: dict | Non
         if flags.repo is not None
         else _ask("Repo (owner/name)", _default_repo(target, existing), yes=yes)
     )
-    branch = flags.branch or _ask(
-        "Integration branch", _default_branch(target, existing), yes=yes
-    )
+    if flags.branch:
+        branch = flags.branch
+    else:
+        guess, is_guess = _guess_integration_branch(target, existing)
+        local = _local_branches(target) if is_guess else []
+        if yes and is_guess and local and guess not in local:
+            # Nothing says which branch is the trunk, and the guess is not even there: recording
+            # it would tell every agent to base its work on a branch that does not exist.
+            listed = ", ".join(local[:5]) + (", ..." if len(local) > 5 else "")
+            print(
+                "init: cannot tell which branch is the integration branch "
+                f"(this repository has: {listed}). Nothing was written; re-run with "
+                "--branch <name>.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        branch = _ask("Integration branch", guess, yes=yes)
+    if yes and not flags.branch:
+        # `--yes` takes the default without a prompt, so say what it picked: every agent is told
+        # to base its branches and PRs on this one.
+        print(f"integration branch: {branch} (pass --branch to change it)")
     test_cmd = flags.test_cmd or _ask(
         "Test command", _default_test_command(target, existing), yes=yes
     )
@@ -1787,12 +2021,17 @@ def _run_interview(target: Path, flags: argparse.Namespace, existing: dict | Non
             if getattr(flags, "work_coordination", None) is not None
             else (existing.get("workCoordination", False) if existing else True)
         ),
-        "rules": [str(rule).strip() for rule in rules if str(rule).strip()][:3],
+        "rules": [str(rule).strip() for rule in rules if str(rule).strip()],
     }
 
 
-def lean_config_from_answers(answers: dict) -> dict:
+def lean_config_from_answers(answers: dict, base: dict | None = None) -> dict:
     """The interview's answers, projected into a lean-1 config.
+
+    With `base` (the lean config already on disk, on a `--force` re-run) the answers are laid over
+    a copy of it, so every key the interview never asks about -- `review`, `security`,
+    `release.*`, `laneStatus`, `builderGithub`, any other `commands` -- survives. Without it the
+    config is built from the answers alone.
 
     `backlog` is always written, even for `local` with no path override: the schema treats an
     ABSENT key as meaning local-default too (for a project that never asked, e.g. one `slim`
@@ -1802,24 +2041,87 @@ def lean_config_from_answers(answers: dict) -> dict:
     second one" line when `backlog` is present, so omitting it for the most common answer would
     make the whole question a no-op. `handoffs` left off and no rules typed still write no key --
     those defaults have no comparable render-path dependency on the key being present."""
-    cfg: dict = {
-        "$schema": "https://tautline.dev/schemas/adapter/lean-1.json",
-        "schemaVersion": LEAN_SCHEMA_VERSION,
-        "project": {"name": answers["name"] or "project"},
-        "integrationBranch": answers["branch"] or DEFAULT_INTEGRATION_BRANCH,
-        "commands": {"test": answers["test_cmd"] or DEFAULT_TEST_COMMAND},
-    }
+    cfg: dict = copy.deepcopy(base) if base else {}
+    cfg["$schema"] = "https://tautline.dev/schemas/adapter/lean-1.json"
+    cfg["schemaVersion"] = LEAN_SCHEMA_VERSION
+    project = cfg["project"] if isinstance(cfg.get("project"), dict) else {}
+    project["name"] = answers["name"] or "project"
     if answers["repo"]:
-        cfg["project"]["repo"] = answers["repo"]
+        project["repo"] = answers["repo"]
+    else:
+        project.pop("repo", None)
+    cfg["project"] = project
+    cfg["integrationBranch"] = answers["branch"] or DEFAULT_INTEGRATION_BRANCH
+    commands = cfg["commands"] if isinstance(cfg.get("commands"), dict) else {}
+    commands["test"] = answers["test_cmd"] or DEFAULT_TEST_COMMAND
+    cfg["commands"] = commands
     provider = answers["backlog_provider"] or "local"
     fields = dict(answers["backlog_fields"])
     cfg["backlog"] = {"provider": provider, **fields}
     cfg["workCoordination"] = answers.get("work_coordination", True)
     if answers["handoffs"]:
         cfg["handoffs"] = True
+    else:
+        cfg.pop("handoffs", None)
     if answers["rules"]:
         cfg["projectRules"] = list(answers["rules"])
+    else:
+        cfg.pop("projectRules", None)
     return cfg
+
+
+def _short_reason(errors: list[str]) -> str:
+    reason = errors[0]
+    return reason if len(reason) <= 80 else reason[:77] + "..."
+
+
+def _drop_unusable_carryover(answers: dict, cfg: dict) -> tuple[dict, dict[str, str]]:
+    """`cfg` is the answers laid over the previous config and it does not validate. When the
+    answers alone are valid, the fault is in something carried over: keep each carried-over
+    setting that still validates and leave out each one that does not, with the validator's reason.
+    The unit is a top-level key, or a sub-key of the partly-owned `project` and `commands`. When
+    the answers themselves are at fault `cfg` is returned as it is, for the caller to refuse."""
+    core = lean_config_from_answers(answers)
+    if lean_config_errors(core):
+        return cfg, {}
+    units: list[tuple[str, str | None]] = []
+    for key in cfg:
+        if key not in core:
+            units.append((key, None))
+        elif key in ("project", "commands") and isinstance(cfg[key], dict):
+            units.extend((key, sub) for sub in cfg[key] if sub not in core[key])
+    repaired = copy.deepcopy(core)
+    unusable: dict[str, str] = {}
+    for key, sub in units:
+        trial = copy.deepcopy(repaired)
+        if sub is None:
+            trial[key] = copy.deepcopy(cfg[key])
+        else:
+            trial[key][sub] = copy.deepcopy(cfg[key][sub])
+        errors = lean_config_errors(trial)
+        if errors:
+            unusable[key if sub is None else f"{key}.{sub}"] = _short_reason(errors)
+        else:
+            repaired = trial
+    return repaired, unusable
+
+
+def _dropped_settings(old: dict, new: dict, prefix: str = "") -> list[str]:
+    """What the previous config had that the new one does not: keys that are gone, and list items
+    (project rules) that are no longer in the list. Scalars that merely changed are not drops --
+    the user answered those."""
+    dropped: list[str] = []
+    for key, old_value in old.items():
+        path = f"{prefix}{key}"
+        if key not in new:
+            dropped.append(path)
+        elif isinstance(old_value, dict) and isinstance(new[key], dict):
+            dropped.extend(_dropped_settings(old_value, new[key], f"{path}."))
+        elif isinstance(old_value, list) and isinstance(new[key], list):
+            missing = [item for item in old_value if item not in new[key]]
+            if missing:
+                dropped.append(f"{path} ({len(missing)} of {len(old_value)} item(s))")
+    return dropped
 
 
 def _backlog_source_of_truth_label(cfg: dict) -> str:
@@ -1835,7 +2137,7 @@ def _backlog_source_of_truth_label(cfg: dict) -> str:
     return f"the local queue ({path or DEFAULT_BACKLOG_PATH})"
 
 
-def _what_next_lines(cfg: dict) -> list[str]:
+def _what_next_lines(cfg: dict, config_arg: str = ADAPTER_FILENAMES[0]) -> list[str]:
     """The 6-line "what next". `tautline backlog add` stays first regardless of provider -- the
     backlog is the source of truth for what to work on next, whichever of the three it is.
 
@@ -1848,10 +2150,11 @@ def _what_next_lines(cfg: dict) -> list[str]:
         f"  2. it lands in {_backlog_source_of_truth_label(cfg)} -- `tautline backlog list` "
         "shows what is next",
         "  3. the process: failing test first, small diffs; before merge, one fresh-context "
-        "adversarial self-review, then one different-model review; fix Critical/P1; never commit secrets",
+        "adversarial self-review and one different-model review (parallel allowed); fix Critical/P1; never commit secrets",
         "  4. the runbook: CLAUDE.md (Claude) / AGENTS.md (Codex) at the repo root -- re-run "
-        "`tautline init --target . --force` anytime to reconfigure",
-        "  5. validate anytime with: tautline validate-adapter " + ADAPTER_FILENAMES[0],
+        "`tautline init --target . --force` anytime to reconfigure (settings it does not ask "
+        "about are kept)",
+        f"  5. validate anytime with: tautline validate-adapter --project {shlex.quote(config_arg)}",
         f"  6. {PLUGIN_ENABLEMENT_HINT}",
     ]
 
@@ -1901,22 +2204,71 @@ def init_command(args: argparse.Namespace) -> int:
         # point -- `answers` does not exist yet -- so the abort is already clean; this only
         # makes it a clean MESSAGE too.
         raise SystemExit("init: aborted (no input; nothing was written)") from None
-    cfg = lean_config_from_answers(answers)
-
+    # On a `--force` re-run over a lean config the answers are laid over a copy of it, so keys the
+    # interview never asks about (review, security, release.*, builderGithub, ...) survive.
+    cfg = lean_config_from_answers(answers, existing_cfg)
     config_path = target / ADAPTER_FILENAMES[0]
-    config_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"wrote {config_path}")
+    unusable: dict[str, str] = {}
+    if existing_cfg is not None and lean_config_errors(cfg):
+        cfg, unusable = _drop_unusable_carryover(answers, cfg)
 
-    # Validate the file that now sits on disk -- not the in-memory dict -- on the SAME formatter
-    # `validate-adapter` uses, so this is genuinely "the same path", not a lookalike. Should never
-    # fire (the interview only ever produces schema-legal shapes); it is the fail-loud net the
-    # spec asks for, not the primary defense.
-    written = json.loads(config_path.read_text(encoding="utf-8"))
-    errors = lean_config_errors(written)
-    for line in lean_validation_report(str(config_path), errors):
-        print(line, file=sys.stderr if errors else sys.stdout)
+    # Validate and render IN MEMORY, before anything touches the disk: a config that fails either
+    # must leave the previous file exactly as it was (and, on a fresh project, no file at all),
+    # on the SAME formatter `validate-adapter` uses so the two fail with identical wording.
+    errors = lean_config_errors(cfg)
     if errors:
+        for line in lean_validation_report(str(config_path), errors):
+            print(line, file=sys.stderr)
+        print(
+            "init: nothing was written. Fix the value(s) above with the matching flag (for "
+            "example --name or --branch) and re-run.",
+            file=sys.stderr,
+        )
         raise SystemExit(1)
+    try:
+        lean_adapter_files(cfg)
+    except LeanAdapterBudgetExceeded as exc:
+        print(f"init: {exc}", file=sys.stderr)
+        print(
+            "init: nothing was written. Shorten the field named above and re-run.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+    # Never overwrite a `.tautline.json` without a way back. A lean one is carried over by the
+    # overlay above, so it only needs a copy when something it held is not in the new config; one
+    # that is not lean (a 1.x adapter, a file that does not parse) is not carried over at all.
+    dropped = _dropped_settings(existing_cfg, cfg) if existing_cfg is not None else []
+    dropped = [f"{name} ({unusable[name]})" if name in unusable else name for name in dropped]
+    previous_copy: Path | None = None
+    if (
+        existing_path is not None
+        and existing_path.name == ADAPTER_FILENAMES[0]
+        and (existing_cfg is None or dropped)
+    ):
+        previous_copy = _unique_destination(
+            existing_path.with_name(existing_path.name + LEGACY_INIT_SUFFIX)
+        )
+        shutil.copy2(str(existing_path), str(previous_copy))
+
+    # Atomic, keeps the file's mode, and writes through a symlinked config instead of replacing it.
+    write_text_atomic(
+        config_path, json.dumps(cfg, indent=2, sort_keys=True) + "\n", follow_symlink=True
+    )
+    print(f"wrote {config_path}")
+    for line in lean_validation_report(str(config_path), []):
+        print(line)
+    if previous_copy is not None:
+        print(f"kept a copy of the previous config at {previous_copy}")
+    if dropped:
+        print(
+            "note: not carried over from the previous config: "
+            + "; ".join(dropped)
+            + " -- recover them from the copy above if you still want them"
+        )
+    trimmed = trimmed_rule_count(cfg)
+    if trimmed:
+        print(f"warning: {_trimmed_rules_message(trimmed)}")
 
     if legacy_to_archive is not None:
         # Never silently strand it: `--force` just wrote `.tautline.json` beside a 1.x-named
@@ -1936,10 +2288,8 @@ def init_command(args: argparse.Namespace) -> int:
     try:
         written_adapters, proposed_adapters = write_lean_adapter_files(target, cfg)
     except LeanAdapterBudgetExceeded as exc:
-        # `config_path` above is ALREADY written and schema-valid at this point -- only the
-        # CLAUDE.md/AGENTS.md render is the problem, so the recovery is a re-render, not a redo of
-        # the interview. Actionable, on the failed path (nonzero exit), never a written over-cap
-        # file.
+        # The same render already succeeded in memory above, so this is only a backstop. Never a
+        # written over-cap file.
         print(f"init: {exc}", file=sys.stderr)
         print(
             f"{config_path} was written and is schema-valid; only the CLAUDE.md/AGENTS.md render "
@@ -1956,6 +2306,9 @@ def init_command(args: argparse.Namespace) -> int:
             "review the proposal and move it into place yourself)"
         )
 
-    for line in _what_next_lines(cfg):
+    config_arg = (
+        ADAPTER_FILENAMES[0] if target == Path.cwd().resolve() else str(config_path)
+    )
+    for line in _what_next_lines(cfg, config_arg):
         print(line)
     return 0

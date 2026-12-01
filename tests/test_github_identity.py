@@ -368,20 +368,29 @@ def test_a_nonsense_env_override_falls_back_rather_than_crashing(gh, monkeypatch
 # --- the rule's reach: policy, skill, runbook -----------------------------------------------------
 
 
-def test_the_runbook_ships_to_the_public_mirror(cli):
-    """It is referenced by a string the shipped CLI prints, so an adopter who follows the warning
-    must be able to reach it. A doc that stays behind in the private repo makes the remedy a dead
-    end for exactly the audience the export exists for."""
+def test_the_runbook_ships_to_the_public_mirror(gh, records_root, tmp_path, cli):
+    """The shared-login warning names a doc by a string the shipped CLI prints, so an adopter who
+    follows it must be able to reach that doc. It has to EXIST in the tree and not be left out of
+    the export; checking only the export prefix rules passed for a file that was not there."""
+    import re
     from pathlib import Path as _Path
 
     from tautline_methodology import public_release
 
-    path = _Path("docs/reference/operations/per-lane-github-identity.md")
-    assert public_release.export_path_included(
-        path,
-        allowed_product_docs=(),
-        excluded_prefixes=cli.PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES,
-    )
+    a, b = _clone(tmp_path, "a"), _clone(tmp_path, "b")
+    _write_record(gh, records_root, lane=a, upstream="github.com/acme/widgets", login="lane-bot")
+    _write_record(gh, records_root, lane=b, upstream="github.com/acme/widgets", login="lane-bot")
+    (warning,) = gh.github_shared_identity_warnings()
+    named = re.findall(r"docs/[\w./-]+\.md", warning)
+    assert named, warning
+    repo_root = _Path(__file__).resolve().parent.parent
+    for name in named:
+        assert (repo_root / name).is_file(), f"the warning names {name}, which does not exist"
+        assert public_release.export_path_included(
+            _Path(name),
+            allowed_product_docs=(),
+            excluded_prefixes=cli.PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES,
+        )
 
 
 # --- Codex R1 findings ---------------------------------------------------------------------------

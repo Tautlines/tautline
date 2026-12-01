@@ -186,9 +186,50 @@ def test_interrupt_during_popen_assignment_reaps_the_started_child(repo, monkeyp
         for child in children:
             try:
                 os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                pass  # already gone; macOS says EPERM when only zombies are left in the group
             child.communicate(timeout=5)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupt_cleanup_survives_a_group_that_can_no_longer_be_signalled(repo, monkeypatch, signum):
+    """macOS answers EPERM, not ESRCH, when every process left in a group is a zombie. The
+    recorder is cleaning up after a child that is already gone, so that is not an error: it
+    reports the interruption as it would have, instead of ending in a traceback."""
+    real_killpg = os.killpg
+    signals_sent = []
+
+    def killpg_then_eperm(pgid, sig):
+        signals_sent.append(sig)
+        try:
+            real_killpg(pgid, sig)  # really stop the child, then answer as macOS can
+        except ProcessLookupError:
+            pass
+        raise PermissionError(1, "Operation not permitted")
+
+    real_popen = subprocess.Popen
+    children = []
+
+    def start_then_interrupt(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        children.append(child)
+        signal.raise_signal(signum)
+        return child
+
+    monkeypatch.setattr(evidence.os, "killpg", killpg_then_eperm)
+    monkeypatch.setattr(evidence.subprocess, "Popen", start_then_interrupt)
+    try:
+        result = evidence._execute(repo, [sys.executable, "-c", "import time; time.sleep(20)"])
+        assert result == (128 + signum, True)
+        assert signals_sent, "the group must have been signalled"
+    finally:
+        monkeypatch.setattr(evidence.os, "killpg", real_killpg)
+        for child in children:
+            try:
+                real_killpg(child.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            child.wait(timeout=5)
 
 
 def test_backward_clock_cannot_hide_a_newer_failure(repo, monkeypatch):

@@ -18,6 +18,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tautline_methodology import backlog, lean  # noqa: E402
 
+from _design_standards import real_design_standards  # noqa: E402
+
 
 LEGACY_MINIMAL = {
     "schemaVersion": "1.0.0",
@@ -68,6 +70,8 @@ def test_a_dict_shaped_review_key_does_not_become_the_review_norm():
     "review",
     [None, "One adversarial review before merge; fix Critical/P1; merge.",
      "  One adversarial review before merge; fix Critical/P1; merge.  ",
+     "Fresh-context adversarial self-review, then one different-model review.",
+     "  Fresh-context adversarial self-review, then one different-model review.  ",
      "Check database migrations for data loss."],
 )
 def test_review_guidance_cannot_replace_the_two_core_reviews(agent, review):
@@ -77,9 +81,11 @@ def test_review_guidance_cannot_replace_the_two_core_reviews(agent, review):
     else:
         cfg["review"] = review
     rendered = lean.render_lean_adapter(cfg, agent=agent)
-    assert "fresh-context adversarial self-review" in rendered
-    assert "self-review (same model), then one independent" in rendered
-    assert "fresh-context review by a different model family" in rendered
+    assert "independent fresh-context reviews" in rendered
+    assert "1 adversarial self-review (same model)" in rendered
+    assert "1 different-model-family review" in rendered
+    assert "parallel allowed" in rendered
+    assert "then one" not in rendered
     assert "Before merge" in rendered
     assert "Fix Critical/P1" in rendered
     if review and review.startswith("Check"):
@@ -164,8 +170,10 @@ def test_the_adapter_stays_in_budget_and_says_what_it_dropped():
     for norm in lean.PROCESS_NORMS:
         assert norm in text
     assert "Rule 0:" in text, "trimming must drop from the END, keeping the first rules"
-    assert "further project rule(s) preserved" in text, "a silent drop is a lost project rule"
-    assert lean.ARCHIVE_DIRNAME in text
+    assert "further project rule(s) omitted for the size cap" in text, "a silent drop loses a rule"
+    note = next(line for line in text.splitlines() if "omitted for the size cap" in line)
+    assert lean.ARCHIVE_DIRNAME not in note, "the rules left out are in .tautline.json, not an archive"
+    assert ".tautline.json" in text
 
 
 def test_a_project_with_no_rules_renders_no_empty_section():
@@ -247,9 +255,251 @@ def test_working_style_lines_render_unconditionally():
     no `handoffs`, no `backlog`, and only the rules LEGACY_MINIMAL itself named."""
     cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
     text = lean.render_lean_adapter(cfg)
-    assert len(lean.WORKING_STYLE_LINES) == 4
+    assert len(lean.WORKING_STYLE_LINES) == 5
     for line in lean.WORKING_STYLE_LINES:
         assert line in text
+
+
+def test_the_memory_line_renders_unconditionally_and_names_the_lane_channel():
+    """Operator directive 2026-10-23: every session is told the host's memory is shared and finite,
+    what to avoid (kernel panics, slowdowns), what to do about it, and the channel other lanes
+    already read. No config key turns it off, and rule trimming never cuts it."""
+    line = lean.WORKING_STYLE_LINES[-1]
+    assert "memory" in line and "kernel panic" in line and "slowdown" in line
+    assert "lanes" in line
+    # No command in the unconditional line: `tautline work update` fails with "no declaration"
+    # on a project that never turned coordination on. The flag lives in the coordination line,
+    # which renders exactly when the command works.
+    assert "`tautline" not in line
+    assert "heavy runs" in lean.WORK_COORDINATION_LINE and "`--goal`" in lean.WORK_COORDINATION_LINE
+    assert "\n" not in line
+
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg)
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg, agent="Codex")
+    cfg["projectRules"] = [f"Rule {index}: " + ("x" * 90) for index in range(40)]
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg), "rule trimming must never cut it"
+
+
+@pytest.fixture
+def standards_shipped(monkeypatch, tmp_path_factory):
+    """Pin the design standards to a file that exists, so a test of the pointer measures the render
+    that carries it in a public export too, which holds no standards file."""
+    path = tmp_path_factory.mktemp("standards") / "design-standards.md"
+    path.write_text("# standards\n", encoding="utf-8")
+    monkeypatch.setattr(lean, "DESIGN_STANDARDS_PATH", path)
+    return path
+
+
+def _assert_every_unconditional_line_is_rendered(text: str) -> None:
+    """A size check passes MORE easily when a line is missing, so the maximal-config tests also
+    assert presence: a render that dropped an unconditional line for some config shape (a backlog
+    block, say) would otherwise fit the cap and stay green."""
+    for line in (
+        lean.MERGE_BATCHING_LINE,
+        *lean.WORKING_STYLE_LINES,
+        lean.DESIGN_STANDARDS_LINE,
+        lean.BUG_TEST_GAP_LINE,
+    ):
+        assert f"- {line}\n" in text, line
+
+
+@pytest.mark.parametrize("provider", backlog.PROVIDERS)
+@pytest.mark.parametrize("agent", ["Claude", "Codex"])
+def test_a_multibyte_maximal_config_that_fit_under_the_old_cap_still_renders(
+    provider, agent, standards_shipped
+):
+    """Different-model review of the host-memory line (2026-10-23): the per-field caps count
+    CHARACTERS, the adapter cap counts BYTES, so a project name of CJK characters is schema-valid
+    and renders ~3x heavier than the ASCII maximal case. A cap raise smaller than the bytes an
+    unconditional line adds would refuse such a config on upgrade -- exactly what raising (rather
+    than lowering a field cap) is meant to avoid. Pinned at the heaviest valid name."""
+    cfg = _maximal_cfg(provider)
+    cfg["project"]["name"] = "界" * (lean.LEAN_PROJECT_NAME_MAX_CHARS - 5) + "N" * 5
+    assert lean.lean_config_errors(cfg) == []
+    text = lean.render_lean_adapter(cfg, agent=agent)
+    assert len(text.encode("utf-8")) <= lean.LEAN_ADAPTER_MAX_BYTES
+    _assert_every_unconditional_line_is_rendered(text)
+
+
+def test_the_design_standards_line_renders_wherever_the_standards_ship_and_names_both_obligations(
+    standards_shipped,
+):
+    """Every project's agents are told to build screens to `tautline standards` and to RCA a
+    `design-standards-ignored` item first. No config key turns it off, and it is the thing that
+    makes the standards reach an adopter's build agents at all. Only the installation decides:
+    one without the standards file renders no pointer (tested below)."""
+    line = lean.DESIGN_STANDARDS_LINE
+    assert "`tautline standards`" in line and "`design-standards-ignored`" in line
+    assert "RCA" in line
+    assert "\n" not in line
+
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg)
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg, agent="Codex")
+    cfg["projectRules"] = [f"Rule {index}: " + ("x" * 90) for index in range(40)]
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg), "rule trimming must never cut it"
+
+
+def test_lean_and_the_cli_name_the_same_design_standards_file():
+    from tautline_methodology import cli
+
+    assert lean.DESIGN_STANDARDS_PATH == cli.DESIGN_STANDARDS_PATH
+
+
+@pytest.mark.parametrize("agent", ["Claude", "Codex"])
+def test_without_the_standards_file_the_render_drops_the_pointer_and_nothing_else(
+    standards_shipped, monkeypatch, tmp_path, agent
+):
+    """The public release holds the design standards back (operator, 2026-12-01), so a pointer to
+    them there would send agents to a verb with nothing to print."""
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    cfg["handoffs"] = True
+    cfg["backlog"] = {"provider": "github", "repo": "widget-org/widget"}
+    with_standards = lean.render_lean_adapter(cfg, agent=agent).splitlines()
+    monkeypatch.setattr(lean, "DESIGN_STANDARDS_PATH", tmp_path / "gone" / "design-standards.md")
+    assert not lean.design_standards_shipped()
+    without = lean.render_lean_adapter(cfg, agent=agent).splitlines()
+    pointer = f"- {lean.DESIGN_STANDARDS_LINE}"
+    assert with_standards.count(pointer) == 1
+    assert pointer not in without
+    assert [line for line in with_standards if line != pointer] == without
+
+
+def test_a_standards_path_that_cannot_be_checked_counts_as_not_shipped(monkeypatch):
+    class _Unstatable:
+        def exists(self) -> bool:
+            raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(lean, "DESIGN_STANDARDS_PATH", _Unstatable())
+    assert lean.design_standards_shipped() is False
+
+
+def test_this_checkout_ships_its_design_standards_so_its_adapters_carry_the_pointer():
+    """Installs from the development repository keep the standards and every adapter they render
+    keeps the pointer, byte for byte. Skips only in a public export."""
+    real_design_standards()
+    assert lean.design_standards_shipped()
+    text = lean.render_lean_adapter(lean.lean_config_from_legacy(LEGACY_MINIMAL))
+    assert f"- {lean.DESIGN_STANDARDS_LINE}\n" in text
+
+
+def test_the_merge_batching_line_renders_unconditionally_and_names_the_batch():
+    """Operator directive 2026-10-27: sessions queued ten green PRs and merged them one at a time,
+    eight hours of gate runs for an hour of work, without once weighing a batch. Every project's
+    agents are told to land ready PRs as a batch (one roll-up PR or merge-queue group, one gate
+    run) and that landing one alone needs a stated reason. No config key turns it off, rule
+    trimming never cuts it, and it is a norm, not a hook: nothing in the render or the guard
+    blocks a serial merge."""
+    line = lean.MERGE_BATCHING_LINE
+    assert line.startswith("Land ready PRs as a batch, not one at a time")
+    assert "roll-up PR" in line and "merge queue that batches" in line
+    assert "gate once" in line
+    assert "reason" in line, "serial landing is an exception with a reason, not a prohibition"
+    assert "never" not in line.lower() and "always" not in line.lower(), "no absolutes"
+    assert "\n" not in line
+
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    text = lean.render_lean_adapter(cfg)
+    assert f"- {line}\n" in text
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg, agent="Codex")
+    # It qualifies the review norm, so it renders in the process block right after it, before
+    # the working-style lines.
+    assert text.index(lean.CORE_REVIEW_NORM) < text.index(line) < text.index(lean.WORKING_STYLE_LINES[0])
+    cfg["projectRules"] = [f"Rule {index}: " + ("x" * 90) for index in range(40)]
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg), "rule trimming must never cut it"
+
+
+def test_the_bug_test_gap_line_renders_unconditionally_and_names_each_obligation(standards_shipped):
+    """Operator directive 2026-11-28, scoped to P0 and P1 on 2026-11-29: a product with a test
+    suite shipped bugs in its core flow (placing an order), and no fix said why the suite had
+    stayed green. Every project's agents are told that an escaped P0/P1 bug comes with the
+    researched reason the tests missed it, which gap that was, the gap closed, and a look at the
+    neighbouring flows. The six gap classes are in the line
+    itself: a deployed project reads the adapter and never the canon, so without them "no test
+    covered this" plus one more mocked test would satisfy every word. No config key turns it off,
+    rule trimming never cuts it, and it is a norm, not a hook: nothing in the render blocks a
+    merge."""
+    line = lean.BUG_TEST_GAP_LINE
+    assert line.startswith("Every escaped bug ranked P0/P1"), "serious escapes only (operator, 2026-11-29)"
+    assert "unranked project" in line, "a backlog without P0/P1 still has a reading"
+    for serious in ("breaks a core flow", "loses or corrupts data", "security hole"):
+        assert serious in line, serious
+    assert "read the tests that should have caught it" in line, "researched, not recalled"
+    assert "the reporter" in line and "the PR" in line, "where the answer goes"
+    assert "with evidence" in line
+    for gap in ("no test", "proxy assertion", "mock past the break", "not gated", "non-blocking",
+                "unlike production"):
+        assert gap in line, gap
+    assert "close that gap test-first" in line
+    assert "sibling flows" in line
+    assert "\n" not in line
+
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    text = lean.render_lean_adapter(cfg)
+    assert f"- {line}\n" in text
+    assert f"- {line}\n" in lean.render_lean_adapter(cfg, agent="Codex")
+    # A product-quality norm, so it sits in the process block right after the design-standards
+    # pointer.
+    assert f"- {lean.DESIGN_STANDARDS_LINE}\n- {line}\n" in text
+    cfg["projectRules"] = [f"Rule {index}: " + ("x" * 90) for index in range(40)]
+    trimmed = lean.render_lean_adapter(cfg)
+    assert f"- {line}\n" in trimmed, "rule trimming must never cut it"
+    assert len(trimmed.encode("utf-8")) <= lean.LEAN_ADAPTER_MAX_BYTES
+
+
+def test_the_canon_and_this_repos_instruction_files_state_the_bug_test_gap_rule():
+    """The canon carries the rule in full: the trigger, all six gap classes, what closing each
+    means, where the answer goes and the core-flow case. The framework's own hand-kept instruction
+    files carry the line, so a session here is held to it too."""
+    root = Path(__file__).resolve().parents[1]
+    canon = (root / "methodology" / "canonical-rules.md").read_text(encoding="utf-8")
+    rule = next((row for row in canon.splitlines() if row.startswith("11. ")), "")
+    assert "why did the test suite not catch" in rule
+    # Scope (operator, 2026-11-29): the analysis is owed for P0 and P1 escapes only.
+    assert "ranked P0 or P1" in rule, "the trigger is the serious escape"
+    assert "no P0/P1 ranking" in rule, "a backlog without a ranking still has a reading"
+    for serious in ("breaks a core flow", "loses or corrupts data", "security hole"):
+        assert serious in rule, serious
+    # A lower escape is fixed with a test and nothing more: the test stays owed (rules 3 and 7).
+    assert "still fixed with a test (rules 3 and 7)" in rule
+    assert "owes no test-gap analysis" in rule
+    assert "neighbouring-flow sweep" in rule and "written answer" in rule
+    for phrase in (
+        "merged or shipped behaviour",  # the trigger
+        "caught before merge",  # ...and what is not one: rule 2's passes stay bounded
+        "Read the tests",  # research, not recall
+        "with evidence",
+        # the six gap classes
+        "no test exists",
+        "proxy",
+        "mocks past the broken layer",
+        "does not run in the gate",
+        "does not block",
+        "differs from production",
+        # closing the gap named, not only adding a test
+        "close the gap you named",
+        "failing test before the fix",
+        "put it in the gate",
+        "say why none can",
+        "neighbouring flows",
+        "file the rest in the backlog",
+        "whoever reported the bug",
+        "core flow",
+        "must drive the real flow end to end",
+    ):
+        assert phrase in rule, phrase
+    assert "adds no gate" in rule, "a norm: rule 7 keeps delivery fast, so no new gate rides in on it"
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        text = (root / name).read_text(encoding="utf-8")
+        for phrase in (
+            "Every escaped bug ranked P0/P1",
+            "unranked project",
+            "loses or corrupts data",
+            "which gap let it through",
+            "sibling flows",
+        ):
+            assert phrase in text, (name, phrase)
 
 
 def test_working_style_lines_survive_project_rule_trimming():
@@ -262,10 +512,10 @@ def test_working_style_lines_survive_project_rule_trimming():
     assert len(text.encode("utf-8")) <= lean.LEAN_ADAPTER_MAX_BYTES
     for line in lean.WORKING_STYLE_LINES:
         assert line in text
-    assert "further project rule(s) preserved" in text
+    assert "further project rule(s) omitted for the size cap" in text
 
 
-def test_the_worst_case_render_leaves_room_for_at_least_one_project_rule():
+def test_the_worst_case_render_leaves_room_for_at_least_one_project_rule(standards_shipped):
     """The adapter's own headroom budget, pinned so a future addition to the unconditional content
     trips this deliberately instead of silently eating what is left of a project's rule budget.
 
@@ -342,7 +592,7 @@ MINIMUM_MAXIMAL_CONFIG_MARGIN = 40
 
 @pytest.mark.parametrize("provider", backlog.PROVIDERS)
 @pytest.mark.parametrize("agent", ["Claude", "Codex"])
-def test_the_maximal_valid_config_still_renders_under_the_cap(provider, agent):
+def test_the_maximal_valid_config_still_renders_under_the_cap(provider, agent, standards_shipped):
     """P2: the floor above (`test_the_worst_case_render_leaves_room_for_at_least_one_project_rule`)
     is real-world headroom against a REALISTIC config; this is the property the cap-overflow fix
     actually enables -- every free-text field simultaneously AT its own cap, `handoffs` ON, zero
@@ -369,6 +619,7 @@ def test_the_maximal_valid_config_still_renders_under_the_cap(provider, agent):
         f"{margin} bytes of margin under the {lean.LEAN_ADAPTER_MAX_BYTES}-byte cap -- want at "
         f"least {MINIMUM_MAXIMAL_CONFIG_MARGIN}"
     )
+    _assert_every_unconditional_line_is_rendered(text)
 
 
 def test_a_config_with_no_rules_and_one_oversized_field_is_refused_not_silently_shipped():
@@ -393,7 +644,7 @@ def test_a_config_with_no_rules_and_one_oversized_field_is_refused_not_silently_
     with pytest.raises(lean.LeanAdapterBudgetExceeded) as excinfo:
         lean.render_lean_adapter(cfg)
     message = str(excinfo.value)
-    assert "2048" in message
+    assert str(lean.LEAN_ADAPTER_MAX_BYTES) in message
     assert "review" in message and "1200" in message, "must name the actual oversized contributor"
 
 
@@ -425,7 +676,9 @@ def test_all_project_rules_dropped_still_prints_a_notice():
     assert len(text.encode("utf-8")) <= lean.LEAN_ADAPTER_MAX_BYTES
     assert "## Project rules" in text
     assert "all 3 project rule(s) omitted for the size cap" in text
-    assert lean.ARCHIVE_DIRNAME in text
+    note = next(line for line in text.splitlines() if "omitted for the size cap" in line)
+    assert lean.ARCHIVE_DIRNAME not in note, "the rules left out are in .tautline.json, not an archive"
+    assert ".tautline.json" in text
 
 
 def test_slim_rerenders_stale_adapter_files_from_the_current_template(tmp_path):
@@ -546,6 +799,45 @@ def test_gitignored_lane_scratch_is_left_where_it_is(tmp_path):
     assert (target / ".ai-continuity" / "HANDOFF.md").is_file()
     assert ".ai-continuity" in result.left_in_place
     assert not (target / lean.ARCHIVE_DIRNAME / ".ai-continuity").exists()
+
+
+def test_a_committed_handoff_is_never_archived_by_slim(tmp_path):
+    """`.ai-continuity/` is a live path -- agents keep writing HANDOFF.md -- and init does not
+    gitignore it, so a project can easily have it committed. Re-running slim on an already-lean
+    project used to `git mv` it into the archive, and docs/reference/handoffs.md says it never
+    does."""
+    target = tmp_path / "project"
+    target.mkdir()
+    subprocess.run(["git", "init", "-q", str(target)], check=True, capture_output=True)
+    lean_cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    lean_cfg["handoffs"] = True
+    _write(target, lean_cfg)
+    (target / ".ai-continuity").mkdir()
+    (target / ".ai-continuity" / "HANDOFF.md").write_text("# Handoff\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(target), "add", ".ai-continuity/HANDOFF.md"],
+        check=True,
+        capture_output=True,
+    )
+
+    for _ in range(2):  # the second run is the idempotent no-op
+        result = lean.slim_project(target)
+        assert (target / ".ai-continuity" / "HANDOFF.md").is_file()
+        assert not (target / lean.ARCHIVE_DIRNAME / ".ai-continuity").exists()
+        assert ".ai-continuity" in result.left_in_place
+        assert not result.moved
+
+
+def test_slim_tells_the_user_when_project_rules_do_not_fit(tmp_path):
+    target = tmp_path / "project"
+    target.mkdir()
+    cfg = lean.lean_config_from_legacy(LEGACY_MINIMAL)
+    cfg["projectRules"] = ["x" * 900, "y" * 900, "z" * 900]
+    _write(target, cfg)
+
+    result = lean.slim_project(target)
+
+    assert any("did not fit the size cap" in note for note in result.notes)
 
 
 # Every form `install-hooks` can produce, including the path forms its per-hook `--*-command`

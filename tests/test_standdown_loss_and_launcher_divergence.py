@@ -135,11 +135,14 @@ def test_hand_replaced_launcher_is_caught_without_any_digest(cli):
     ]
 
 
-def test_divergence_notice_names_the_regeneration_command_per_launcher(cli):
+def test_divergence_notice_names_the_launcher_and_the_remedy(cli):
+    # The per-launcher `install-claude-launcher` command this pinned named a verb that no longer
+    # exists; the notice now gives the same remedy as the cutover warning.
     launcher = _generated_launcher(cli.USER_BIN_DIR / "yolo-verbose")
     lines = cli.launcher_divergence_lines([(launcher, cli.LAUNCHER_DIVERGENCE_HAND_REPLACED)])
     body = "\n".join(lines)
-    assert f"install-claude-launcher --name {launcher.name} --force" in body
+    assert cli.LAUNCHER_CUTOVER_REMEDY in body
+    assert "install-claude-launcher" not in body
     greppable = [line for line in lines if line.startswith("launcher_divergence: ")]
     assert len(greppable) == 1, lines
     assert str(launcher) in greppable[0]

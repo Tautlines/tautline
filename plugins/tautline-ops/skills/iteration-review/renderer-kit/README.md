@@ -6,6 +6,10 @@ A small, self-contained [Remotion](https://remotion.dev) project that renders a
 so the same code works for any project. This kit is the proven reference
 implementation (the bundled worked example is the fictional Example SaaS "Order Catalog Taxonomy" goal).
 
+**Status.** This is a standalone project, built and run with its own npm scripts (see
+`package.json`). The `tautline` CLI has no command that installs it, builds or validates a
+`GoalReview`, renders it, or uploads and publishes the result. Rendering is manual, as below.
+
 ## How it works
 
 - The composition `IterationReview` takes a `GoalReview` as its props.
@@ -26,12 +30,17 @@ Scenes, in order: **Intro (goal + why)** → **What users get** → **Highlight 
 
 ## Install
 
+Copy this directory (`renderer-kit/`, which is
+`plugins/tautline-ops/skills/iteration-review/renderer-kit/` in a checkout of the repository) to a
+working folder, and install its locked dependencies there. Do not install dependencies inside the
+plugin tree.
+
 ```bash
-tautline iteration-review-renderer-setup
+cp -R path/to/renderer-kit ~/iteration-review-renderer
+cd ~/iteration-review-renderer
+npm ci
 ```
 
-The setup command syncs this source kit to `~/.local/state/minervit/renderer-kit/`
-and runs `npm ci` there. Do not install dependencies inside the plugin tree.
 First render downloads a headless Chrome shell automatically.
 
 ## Render a real video (the normal path)
@@ -40,7 +49,7 @@ Pass a project's `GoalReview` JSON with `--props`; it overrides the bundled
 sample and is validated against the schema:
 
 ```bash
-cd ~/.local/state/minervit/renderer-kit
+cd ~/iteration-review-renderer
 npx remotion render src/index.ts IterationReview out/<goal-id>.mp4 \
   --props=path/to/<goal-id>.goal-review.json
 ```
@@ -51,7 +60,7 @@ shape and `../DATA-CONTRACT.md` for how to build it from run-state.
 ## Preview / iterate
 
 ```bash
-cd ~/.local/state/minervit/renderer-kit
+cd ~/iteration-review-renderer
 npm run studio          # opens Remotion Studio; edit props live in the sidebar
 npm run render:sample   # renders the bundled sample to out/sample-iteration-review.mp4
 ```
@@ -59,7 +68,7 @@ npm run render:sample   # renders the bundled sample to out/sample-iteration-rev
 ## Verify the kit
 
 ```bash
-cd ~/.local/state/minervit/renderer-kit
+cd ~/iteration-review-renderer
 npm run typecheck       # tsc --noEmit
 npm test                # vitest: schema + duration-math tests
 ```
@@ -67,7 +76,7 @@ npm test                # vitest: schema + duration-math tests
 Cheap per-scene layout checks before a full render:
 
 ```bash
-cd ~/.local/state/minervit/renderer-kit
+cd ~/iteration-review-renderer
 npx remotion still src/index.ts IterationReview out/check.png --frame=120 --scale=0.5 \
   --props=path/to/<goal-id>.goal-review.json
 ```

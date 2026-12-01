@@ -7,7 +7,7 @@ It archives, it never deletes, and running it twice is a no-op.
 
 | | Before | After |
 |---|---|---|
-| `CLAUDE.md` / `AGENTS.md` | ~16KB of rendered process | under 2KB: project facts, six process norms, and a standing working-style block (autonomy, blocked-handling, subagent fan-out, evidence-before-done) |
+| `CLAUDE.md` / `AGENTS.md` | ~16KB of rendered process | under 3KB (2927-byte cap): project facts, the process norms (the canon's six plus the PR-batching and bug-test-gap lines, and a design-standards line where the installation carries design standards), and a standing working-style block (autonomy, blocked-handling, subagent fan-out, evidence-before-done, host-memory discipline) |
 | `.tautline.json` | ~25KB, ~57 keys | under 1KB, `schemaVersion: "lean-1"` |
 | `~/.claude/settings.json` | 18 framework hook entries across 5 events | your own hooks only |
 | `.git/hooks/` | framework `pre-commit` + `pre-push` | your own hooks only |
@@ -21,8 +21,12 @@ It archives, it never deletes, and running it twice is a no-op.
    ```bash
    cd <your framework checkout>          # e.g. ~/Projects/Tautline
    git fetch origin --prune
-   git switch experimental && git pull --ff-only
+   git switch main && git pull --ff-only
    ```
+
+   `main` is the stable channel and the default. If you chose the opt-in `experimental` channel
+   (see [update-channels.md](update-channels.md)), switch to that branch instead; the public
+   repository publishes `main` only.
 
 2. **Make sure the project has no uncommitted work.** `slim` uses `git mv`, and reviewing the
    migration is much easier against a clean tree.
@@ -100,9 +104,11 @@ permission grants and does not belong in a repository.
 - **It does not restore the hook the installer displaced.** If `.git/hooks/pre-commit.before-minervit`
   exists, that is your original hook. `slim` prints the exact `mv` to put it back; it will not
   re-arm an executable that runs on every commit without you asking.
-- **It does not move gitignored lane scratch.** `.ai-work/`, `.ai-runs/` and `.ai-continuity/` stay
-  where they are and are reported. Moving them under `docs/` would un-ignore them and stage
-  whatever was on disk. Nothing writes them after the migration; delete them when you feel like it.
+- **It does not move gitignored lane scratch.** `.ai-work/` and `.ai-runs/` stay where they are
+  and are reported. Moving them under `docs/` would un-ignore them and stage whatever was on
+  disk. Nothing writes them after the migration; delete them when you feel like it.
+- **It never moves `.ai-continuity/`.** That is where the continuity handoff lives, and agents keep
+  writing it after the migration, so `slim` leaves it in place whether or not git tracks it.
   Review ledgers and plan directories are different — they are process *history*, so they are
   archived whether or not git tracks them.
 - **It does not overwrite a hand-authored `CLAUDE.md`.** A file without the `<!-- GENERATED -->`
@@ -126,7 +132,7 @@ permission grants and does not belong in a repository.
   "project": {"name": "Example SaaS", "repo": "example-org/example-saas"},
   "integrationBranch": "main",
   "commands": {"test": "make preflight"},
-  "review": "Fresh-context adversarial self-review, then one different-model review.",
+  "review": "Adversarial self-review and different-model review; parallel allowed.",
   "security": {"secretScan": true, "customerDataScan": true},
   "release": {"batched": true},
   "laneStatus": "advisory",

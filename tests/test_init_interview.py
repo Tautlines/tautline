@@ -100,12 +100,31 @@ def test_yes_with_no_flags_in_a_plain_directory_gives_the_golden_minimal_config(
     assert "tautline backlog add" in out
 
 
-def test_yes_prefers_git_remote_and_current_branch_over_the_bare_defaults(tmp_path, capsys):
+def _git_repo(target: Path, branch: str) -> None:
+    subprocess.run(["git", "init", "-q", "-b", branch, str(target)], check=True, capture_output=True)
+
+
+@pytest.fixture
+def isolated_git(monkeypatch):
+    """No user or system git config: the integration-branch default reads `init.defaultBranch`."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def test_yes_prefers_git_remote_and_origin_head_over_the_bare_defaults(
+    tmp_path, capsys, isolated_git
+):
     target = tmp_path / "repo"
     target.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "trunk", str(target)], check=True, capture_output=True)
+    _git_repo(target, "trunk")
     subprocess.run(
         ["git", "-C", str(target), "remote", "add", "origin", "git@github.com:acme/widget.git"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(target), "symbolic-ref", "refs/remotes/origin/HEAD",
+         "refs/remotes/origin/trunk"],
         check=True,
         capture_output=True,
     )
@@ -114,6 +133,56 @@ def test_yes_prefers_git_remote_and_current_branch_over_the_bare_defaults(tmp_pa
     cfg = _read_config(target)
     assert cfg["project"] == {"name": "repo", "repo": "acme/widget"}
     assert cfg["integrationBranch"] == "trunk"
+
+
+def test_yes_never_records_the_checked_out_feature_branch_as_the_integration_branch(
+    tmp_path, capsys, isolated_git
+):
+    """`origin/HEAD` is only set by `git clone`. After `git init` plus `git remote add`, the
+    checked-out branch is whatever the user happens to be on; recording it silently told every
+    agent to base its PRs on `fix/short`."""
+    target = tmp_path / "repo"
+    target.mkdir()
+    _git_repo(target, "main")
+    subprocess.run(
+        ["git", "-C", str(target), "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "commit", "-q", "--allow-empty", "-m", "first"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(target), "checkout", "-q", "-b", "fix/short"],
+        check=True,
+        capture_output=True,
+    )
+    assert lean.init_command(_ns(target, yes=True)) == 0
+    assert _read_config(target)["integrationBranch"] == "main"
+    out = capsys.readouterr().out
+    assert "integration branch: main" in out, "--yes must say which branch it picked"
+
+
+def test_the_default_branch_prefers_an_existing_trunk_branch(tmp_path, isolated_git):
+    target = tmp_path / "repo"
+    target.mkdir()
+    _git_repo(target, "master")
+    subprocess.run(
+        ["git", "-C", str(target), "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "commit", "-q", "--allow-empty", "-m", "first"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(target), "checkout", "-q", "-b", "fix/short"],
+        check=True,
+        capture_output=True,
+    )
+    assert lean._default_branch(target, None) == "master"
+    subprocess.run(
+        ["git", "-C", str(target), "config", "init.defaultBranch", "master"],
+        check=True,
+        capture_output=True,
+    )
+    assert lean._default_branch(target, None) == "master"
 
 
 # --- explicit flags, one per question, plus the provider follow-ups -----------------------------
@@ -214,7 +283,8 @@ def test_the_backlog_answer_is_echoed_with_a_confirm_line(
 
 
 def test_backlog_board_must_be_a_jira_board_id(tmp_path):
-    """`init`'s fail-loud validation step is Track J's REAL `backlog_config_errors`, not a
+    """`init`'s fail-loud validation step (it runs before anything is written) is Track J's REAL
+    `backlog_config_errors`, not a
     lookalike: a human-readable board NAME (the natural thing to type) is caught here, because
     Jira boards are addressed by numeric id, not name."""
     target = tmp_path / "svc"
@@ -232,10 +302,8 @@ def test_backlog_board_must_be_a_jira_board_id(tmp_path):
             )
         )
     assert excinfo.value.code == 1
-    written = _read_config(target)
-    assert lean.lean_config_errors(written), (
-        "the config was still written to disk (fail-loud reports the error on the file that "
-        "exists, per the spec, rather than silently discarding it) but must remain invalid"
+    assert not (target / ".tautline.json").exists(), (
+        "the config is validated before it is written, so an invalid one never reaches the disk"
     )
 
 
@@ -406,6 +474,158 @@ def test_force_over_a_lean_config_does_not_touch_any_legacy_file(tmp_path):
     assert lean.init_command(_ns(target, yes=True, name="First")) == 0
     assert lean.init_command(_ns(target, yes=True, name="Second", force=True)) == 0
     assert not (target / (".tautline.json" + lean.LEGACY_INIT_SUFFIX)).exists()
+
+
+RICH_LEAN_CONFIG = {
+    "schemaVersion": "lean-1",
+    "project": {"name": "Rich", "repo": "acme/rich"},
+    "integrationBranch": "main",
+    "commands": {"test": "make test"},
+    "review": "Check database migrations for data loss.",
+    "security": {"secretScan": True, "customerDataScan": True},
+    "release": {
+        "batched": True,
+        "protectedBranches": ["main", "stable"],
+        "workflows": ["release.yml"],
+        "upgradePathTest": "tests/test_upgrade.py",
+    },
+    "laneStatus": "advisory",
+    "builderGithub": {"owner": "acme", "projectNumber": 7},
+    "projectRules": ["rule one", "rule two", "rule three", "rule four", "rule five"],
+}
+
+
+def _write_config(target: Path, cfg: dict) -> None:
+    (target / ".tautline.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def test_force_keeps_every_setting_the_interview_never_asks_about(tmp_path, capsys):
+    """The printed hint calls `init --force` the way to reconfigure. It used to rebuild the config
+    from the answers alone, silently dropping the protected release branches, the board
+    coordinates, the review focus, the security toggles and every rule after the third."""
+    target = tmp_path / "proj"
+    target.mkdir()
+    _write_config(target, RICH_LEAN_CONFIG)
+
+    assert lean.init_command(_ns(target, yes=True, force=True, test_cmd="make check")) == 0
+
+    cfg = _read_config(target)
+    for key in ("review", "security", "release", "laneStatus", "builderGithub", "projectRules"):
+        assert cfg[key] == RICH_LEAN_CONFIG[key], key
+    assert cfg["commands"]["test"] == "make check", "the answered field is the one that changed"
+    assert not (target / (".tautline.json" + lean.LEGACY_INIT_SUFFIX)).exists(), (
+        "nothing was dropped, so there is nothing to keep a copy of"
+    )
+    assert "not carried over" not in capsys.readouterr().out
+
+
+def test_force_says_what_it_drops_and_keeps_a_copy(tmp_path, capsys):
+    target = tmp_path / "proj"
+    target.mkdir()
+    _write_config(target, RICH_LEAN_CONFIG)
+
+    assert lean.init_command(_ns(target, yes=True, force=True, rules=["rule one"])) == 0
+
+    kept = target / (".tautline.json" + lean.LEGACY_INIT_SUFFIX)
+    assert json.loads(kept.read_text(encoding="utf-8")) == RICH_LEAN_CONFIG
+    out = capsys.readouterr().out
+    assert "not carried over" in out and "projectRules (4 of 5 item(s))" in out
+    assert str(kept) in out
+    assert _read_config(target)["release"] == RICH_LEAN_CONFIG["release"]
+
+
+def test_force_over_a_1x_tautline_json_keeps_a_copy(tmp_path, capsys):
+    """A `.tautline.json` that is not lean cannot be carried over by the overlay at all, and it is
+    not the legacy file name, so nothing used to archive it."""
+    target = tmp_path / "proj"
+    target.mkdir()
+    old = json.dumps({"schemaVersion": "1.0.0", "project": "Old Co", "bulk": "x" * 2000})
+    (target / ".tautline.json").write_text(old, encoding="utf-8")
+
+    assert lean.init_command(_ns(target, yes=True, force=True, name="New")) == 0
+
+    kept = target / (".tautline.json" + lean.LEGACY_INIT_SUFFIX)
+    assert kept.read_text(encoding="utf-8") == old
+    assert _read_config(target)["project"]["name"] == "New"
+
+
+def test_an_invalid_config_is_never_written_on_a_fresh_project(tmp_path, capsys):
+    target = tmp_path / "proj"
+    target.mkdir()
+
+    with pytest.raises(SystemExit) as excinfo:
+        lean.init_command(_ns(target, yes=True, name="n" * 60))
+
+    assert excinfo.value.code == 1
+    assert sorted(path.name for path in target.iterdir()) == []
+    err = capsys.readouterr().err
+    assert "40-character cap" in err and "nothing was written" in err
+
+
+def test_an_invalid_config_leaves_the_previous_file_untouched_under_force(tmp_path, capsys):
+    target = tmp_path / "proj"
+    target.mkdir()
+    _write_config(target, RICH_LEAN_CONFIG)
+    before = (target / ".tautline.json").read_bytes()
+
+    with pytest.raises(SystemExit) as excinfo:
+        lean.init_command(_ns(target, yes=True, force=True, branch="b" * 40))
+
+    assert excinfo.value.code == 1
+    assert (target / ".tautline.json").read_bytes() == before
+    assert sorted(path.name for path in target.iterdir()) == [".tautline.json"]
+
+
+def test_a_long_directory_name_is_clamped_to_a_valid_default_name(tmp_path):
+    target = tmp_path / "my-really-long-project-directory-name-for-customer-portal"
+    target.mkdir()
+
+    assert lean.init_command(_ns(target, yes=True)) == 0
+
+    name = _read_config(target)["project"]["name"]
+    assert 0 < len(name) <= lean.LEAN_PROJECT_NAME_MAX_CHARS
+    assert (target / "CLAUDE.md").is_file()
+
+
+def test_the_closing_validate_hint_is_a_command_that_works(tmp_path):
+    target = tmp_path / "proj"
+    target.mkdir()
+    result = _run_cli(["init", "--yes"], cwd=target, input="")
+    assert result.returncode == 0, result.stderr
+    hint = next(line for line in result.stdout.splitlines() if "validate anytime" in line)
+    command = hint.split("with:", 1)[1].split()
+    assert command[0] == "tautline"
+
+    checked = _run_cli(command[1:], cwd=target)
+    assert checked.returncode == 0, checked.stderr
+    assert "matches the lean-1 schema" in checked.stdout
+
+
+def test_the_validate_hint_names_the_config_by_path_when_target_is_elsewhere(tmp_path):
+    target = tmp_path / "proj"
+    target.mkdir()
+    result = _run_cli(["init", "--yes", "--target", str(target)], cwd=tmp_path, input="")
+    assert result.returncode == 0, result.stderr
+    assert f"--project {target / '.tautline.json'}" in result.stdout
+
+
+def test_dropped_project_rules_are_reported_by_init(tmp_path, capsys):
+    """Rules that do not fit the instruction files' size cap are only in `.tautline.json`; init
+    used to print nothing, so the user believed all of them were active."""
+    target = tmp_path / "proj"
+    target.mkdir()
+    rules = ["a" * 900, "b" * 900, "c" * 900]
+
+    assert lean.init_command(_ns(target, yes=True, rules=rules)) == 0
+
+    assert _read_config(target)["projectRules"] == rules
+    out = capsys.readouterr().out
+    assert "warning: 3 project rule(s) did not fit the size cap" in out
+    claude = (target / "CLAUDE.md").read_text(encoding="utf-8")
+    # The note about the rules left out says where they really are, not an archive that a fresh
+    # project does not have.
+    note = next(line for line in claude.splitlines() if "omitted for the size cap" in line)
+    assert ".tautline.json" in note and "archive" not in note
 
 
 # --- rendering -------------------------------------------------------------------------------

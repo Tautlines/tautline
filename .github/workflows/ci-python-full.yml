@@ -70,7 +70,11 @@ jobs:
           # A scheduled run is dispatched from the DEFAULT branch, so without this it would test
           # `main` -- the stable channel, many minors behind -- and report green about a tree
           # nobody is developing on. Push and manual runs use the ref that triggered them.
-          ref: ${{ github.event_name == 'schedule' && 'experimental' || github.sha }}
+          #
+          # Only in the development repository. The public repository carries `main` alone, so
+          # asking it for `experimental` failed the checkout every day; there the scheduled run
+          # tests the commit it was dispatched for, which is the tree that repository has.
+          ref: ${{ (github.event_name == 'schedule' && github.repository == 'Tautlines/tautline-dev') && 'experimental' || github.sha }}
 
       - uses: ./.github/actions/assert-runner-identity
         with:
@@ -188,7 +192,10 @@ jobs:
           # without this the daily package smoke would build and install `main` -- the stable
           # channel -- and report green about a tree nobody is developing on. Easy to miss when a
           # job moves into a workflow whose other job already had the override.
-          ref: ${{ github.event_name == 'schedule' && 'experimental' || github.sha }}
+          #
+          # The same expression as the matrix job, so the two test one tree: the redirect applies
+          # only in the development repository, the one that has an `experimental` branch.
+          ref: ${{ (github.event_name == 'schedule' && github.repository == 'Tautlines/tautline-dev') && 'experimental' || github.sha }}
 
       - uses: ./.github/actions/assert-runner-identity
         with:

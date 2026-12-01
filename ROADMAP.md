@@ -18,6 +18,10 @@ Future items are proposals, not delivery commitments.
   GitHub facts, including PR outcomes and exact-head CI in the work view.
 - Operator decisions with persisted answers and acknowledgement.
 - Specialized builder GitHub controls, diagnostics, security checks, and batched releases.
+- Optional Build Heartbeat in `tautline-ops`: a scheduled Claude desktop app task that starts
+  and checks builder sessions, with a local journal and an opt-in Google Chat mirror. See
+  [Build Heartbeat](docs/reference/build-heartbeat.md); its portal is not part of the public
+  release.
 
 Coordination is advisory, local by default and optionally shared through Git. Evidence and health do not certify acceptance or deployment.
 The inbox does not execute answers. These boundaries matter more than an expansive feature list.

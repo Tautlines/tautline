@@ -1,4 +1,4 @@
-"""The builder lane's ENTIRE GitHub surface: read the board, read issues, write two things.
+"""The builder lane's ENTIRE GitHub surface: read the board, read issues, write three things.
 
 A builder lane gets these verbs and NOTHING else against GitHub. That is the point of the module,
 not an accident of what has been implemented so far:
@@ -9,10 +9,13 @@ not an accident of what has been implemented so far:
 * the BOARD IS READ-ONLY. There is no `board move`, no `board set-status`, no `item-add`. A lane
   that could move a card could quietly reorganise a human's board, and the board's ordering is the
   product director's statement of what matters -- it is an input to the lane, never an output;
-* the only writes that exist are ONE issue comment (`issue comment`) and ONE debt
-  issue (`debt file`). Both are read back before they are reported as done, because in this codebase
-  a 2xx is not evidence: GitHub silently drops `labels` when a token cannot write issues, and a
-  comment that 201s but cannot be fetched is a comment nobody can act on.
+* the only writes that exist are ONE issue comment (`issue comment`), ONE debt issue (`debt
+  file`) and ONE verified close (`issue close`), which refuses unless every written acceptance
+  criterion has evidence and a merged PR built the item, and which never touches the card: closing
+  an issue and moving it on the board are different decisions, and the board's is not the lane's.
+  All three are read back before they are reported as done, because in this codebase a 2xx is not
+  evidence: GitHub silently drops `labels` when a token cannot write issues, and a comment that
+  201s but cannot be fetched is a comment nobody can act on.
 
 THE VERBS DO NOT CHECK THE BUILDER ROLE. They read a board and post a comment; a human running one
 by hand harms nothing, and a role check here would be a second, weaker copy of the guard that
@@ -476,6 +479,16 @@ _BOARD_QUERY = """query($login:String!,$number:Int!,$cursor:String){
             ... on ProjectV2ItemFieldSingleSelectValue{name field{... on ProjectV2FieldCommon{name}}}
             ... on ProjectV2ItemFieldTextValue{text field{... on ProjectV2FieldCommon{name}}}
             ... on ProjectV2ItemFieldNumberValue{number field{... on ProjectV2FieldCommon{name}}}
+            ... on ProjectV2ItemIssueFieldValue{
+              field{... on ProjectV2FieldCommon{name}}
+              issueFieldValue{
+                __typename
+                ... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{options{name}}}}
+                ... on IssueFieldTextValue{textValue:value}
+                ... on IssueFieldNumberValue{numberValue:value}
+                ... on IssueFieldDateValue{dateValue:value}
+              }
+            }
           }}
           content{
             __typename
@@ -652,6 +665,7 @@ class BoardItem:
     item_type: str
     size: str
     labels: tuple[str, ...] = ()
+    priority: str = ""
     prs: tuple[str, ...] = ()
     comments: int = 0
     sub_total: int = 0
@@ -672,6 +686,7 @@ class BoardItem:
             "status": _safe(self.status, MAX_FIELD_CHARS),
             "type": _safe(self.item_type, MAX_FIELD_CHARS),
             "size": _safe(self.size, MAX_FIELD_CHARS),
+            "priority": _safe(self.priority, MAX_FIELD_CHARS),
             "labels": [_safe(name, MAX_FIELD_CHARS) for name in self.labels],
             "prs": [_safe(url, MAX_URL_CHARS) for url in self.prs],
             "prCount": self.pr_count,
@@ -681,7 +696,12 @@ class BoardItem:
 
 
 def _field_values(node: dict) -> dict:
-    """`{field name: value as text}` for every single-select, text and number value on a card."""
+    """`{field name: value as text}` for every single-select, text and number value on a card.
+
+    An ORGANIZATION issue field shown as a project column (GitHub's org-level Priority, for one)
+    arrives as `ProjectV2ItemIssueFieldValue` with its value one level down, under
+    `issueFieldValue`. It is read the same way as a project field of the same name.
+    """
     values: dict = {}
     holder = node.get("fieldValues")
     for entry in (holder.get("nodes") or []) if isinstance(holder, dict) else []:
@@ -690,6 +710,13 @@ def _field_values(node: dict) -> dict:
         field_def = entry.get("field")
         name = str(field_def.get("name") or "") if isinstance(field_def, dict) else ""
         if not name:
+            continue
+        nested = entry.get("issueFieldValue")
+        if isinstance(nested, dict):
+            for key in ("name", "textValue", "numberValue", "dateValue"):
+                if nested.get(key) is not None:
+                    values[name] = str(nested[key])
+                    break
             continue
         if entry.get("name") is not None:
             values[name] = str(entry["name"])
@@ -735,6 +762,7 @@ def board_items(project: dict, cfg: BoardConfig) -> list[BoardItem]:
                 status=values.get(cfg.status_field, ""),
                 item_type=values.get(cfg.type_field, ""),
                 size=values.get("Size", ""),
+                priority=values.get(cfg.priority_field, ""),
                 labels=tuple(
                     str(entry.get("name") or "")
                     for entry in (labels_holder.get("nodes") or [])
@@ -754,8 +782,41 @@ def board_items(project: dict, cfg: BoardConfig) -> list[BoardItem]:
     return out
 
 
+def _org_field_options(project: dict, name: str) -> list[str]:
+    """An org issue field's declared options, in the org's order, read off the first card that has
+    a value for it. The project side reports no options for such a column; the value carries them."""
+    items = project.get("items") if isinstance(project.get("items"), dict) else {}
+    for node in (items.get("nodes") or []) if isinstance(items, dict) else []:
+        holder = node.get("fieldValues") if isinstance(node, dict) else None
+        for entry in (holder.get("nodes") or []) if isinstance(holder, dict) else []:
+            if not isinstance(entry, dict):
+                continue
+            field_def = entry.get("field")
+            if not isinstance(field_def, dict) or str(field_def.get("name") or "") != name:
+                continue
+            nested = entry.get("issueFieldValue")
+            org_field = nested.get("field") if isinstance(nested, dict) else None
+            options = org_field.get("options") if isinstance(org_field, dict) else None
+            if isinstance(options, list) and options:
+                return [str(o.get("name") or "") for o in options if isinstance(o, dict)]
+    return []
+
+
+def _observed_values(project: dict, name: str) -> list[str]:
+    """The distinct values the cards carry for one field, in priority-rank order."""
+    items = project.get("items") if isinstance(project.get("items"), dict) else {}
+    nodes = (items.get("nodes") or []) if isinstance(items, dict) else []
+    seen = {_field_values(node).get(name, "") for node in nodes if isinstance(node, dict)}
+    return sorted((value for value in seen if value), key=_natural_key)
+
+
 def board_fields(project: dict) -> list[dict]:
-    """Every single-select field and its LIVE option names, so nobody guesses a column name."""
+    """Every single-select field and its LIVE option names, so nobody guesses a column name.
+
+    A column backed by an ORGANIZATION issue field reports no options on the project side (they
+    live on the org's issue field), so for such a field the values the cards actually carry are
+    listed instead of a misleading "(no options)".
+    """
     holder = project.get("fields") if isinstance(project.get("fields"), dict) else {}
     out: list[dict] = []
     for entry in (holder.get("nodes") or []) if isinstance(holder, dict) else []:
@@ -764,17 +825,63 @@ def board_fields(project: dict) -> list[dict]:
         options = entry.get("options")
         if not isinstance(options, list):
             continue
+        name = str(entry.get("name") or "")
+        names = [
+            str(option.get("name") or "") for option in options if isinstance(option, dict)
+        ] or _org_field_options(project, name) or _observed_values(project, name)
         out.append(
             {
-                "name": _safe(entry.get("name") or "", MAX_FIELD_CHARS),
-                "options": [
-                    _safe(option.get("name") or "", MAX_FIELD_CHARS)
-                    for option in options
-                    if isinstance(option, dict)
-                ],
+                "name": _safe(name, MAX_FIELD_CHARS),
+                "options": [_safe(option, MAX_FIELD_CHARS) for option in names],
             }
         )
     return out
+
+
+def _natural_key(value: str) -> tuple:
+    """`P2` before `P10`: digit runs compare as numbers, everything else case-insensitively."""
+    return tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part.lower())
+        for part in re.split(r"(\d+)", value.strip())
+        if part
+    )
+
+
+def _priority_options(project: dict, cfg: BoardConfig) -> list[str]:
+    """The priority field's declared options, best first, or [] when the project declares none."""
+    holder = project.get("fields") if isinstance(project.get("fields"), dict) else {}
+    for entry in (holder.get("nodes") or []) if isinstance(holder, dict) else []:
+        if isinstance(entry, dict) and str(entry.get("name") or "") == cfg.priority_field:
+            options = entry.get("options")
+            if isinstance(options, list) and options:
+                return [str(o.get("name") or "") for o in options if isinstance(o, dict)]
+    return _org_field_options(project, cfg.priority_field)
+
+
+def pull_order(items: list[BoardItem], project: dict, cfg: BoardConfig) -> list[BoardItem]:
+    """The order work is PULLED in: highest priority first, board position within a priority.
+
+    Rank comes from the priority field's declared option order, first option most urgent: the
+    project's own options for a plain single-select, or the org's options (carried on each card's
+    value) for a column backed by an org issue field. With no declared options at all (a text
+    field), values rank naturally -- P0 before P1 before P10.
+    A card with no priority comes after every card that has one. The sort is stable, so within
+    one priority the board's own position order -- the director's sequence -- is kept.
+    """
+    declared = _priority_options(project, cfg)
+    ranks = {name.strip().lower(): index for index, name in enumerate(declared)}
+
+    def key(pair: tuple[int, BoardItem]) -> tuple:
+        position, item = pair
+        value = item.priority.strip()
+        if not value:
+            return (2, (), position)
+        if ranks:
+            folded = value.lower()
+            return (0 if folded in ranks else 1, (ranks.get(folded, 0), _natural_key(value)), position)
+        return (0, _natural_key(value), position)
+
+    return [item for _pos, item in sorted(enumerate(items), key=key)]
 
 
 def _matches(value: str, wanted: str) -> bool:
@@ -791,7 +898,7 @@ def filter_items(
     text: str = "",
     show_all: bool = False,
 ) -> list[BoardItem]:
-    """The visible cards. Order is never touched -- it is the board's statement, not a preference."""
+    """The visible cards, in the order given. Ordering is `pull_order`'s job, not a filter's."""
     named = [s for s in (statuses or []) if s.strip()]
     hidden = {s.strip().lower() for s in cfg.hidden_statuses}
     if named:
@@ -846,7 +953,7 @@ def issue_number(value: object, *, verb: str = "this verb") -> int:
             "number in the first column."
         )
     text = _safe(str(value), 40).strip().lstrip("#")
-    if not text.isdigit():
+    if not (text.isdecimal() and text.isascii()):
         raise BuilderGitHubError(
             f"{_safe(value, 40)!r} is not an issue number. Run `tautline board list` and use the "
             "number in the first column."
@@ -883,6 +990,11 @@ def issue_labels(payload: dict) -> list[str]:
         str(entry.get("name") or "") if isinstance(entry, dict) else str(entry)
         for entry in (payload.get("labels") or [])
     ]
+
+
+def design_standards_ignored(detail: dict) -> bool:
+    """Whether an `issue_json` detail carries the design-standards-ignored label."""
+    return backlog.is_design_standards_ignored(detail["labels"])
 
 
 def list_comments(client: _Client, repo: str, number: int) -> list[dict]:
@@ -1121,10 +1233,14 @@ def _board_list(ctx: _Context, args: argparse.Namespace) -> int:
         text=getattr(args, "text", "") or "",
         show_all=bool(getattr(args, "all", False)),
     )
+    order = "position" if getattr(args, "position", False) else "priority"
+    if order == "priority":
+        shown = pull_order(shown, project, ctx.cfg)
     if ctx.as_json:
         return _emit(
             {
                 "verb": "board list",
+                "order": order,
                 "repo": ctx.cfg.repo,
                 "owner": ctx.cfg.owner,
                 "projectNumber": ctx.cfg.project_number,
@@ -1136,11 +1252,13 @@ def _board_list(ctx: _Context, args: argparse.Namespace) -> int:
         )
     print(
         f"board list {ctx.cfg.repo} ({ctx.cfg.owner} project {ctx.cfg.project_number}: "
-        f"{len(shown)} of {len(items)} items)"
+        f"{len(shown)} of {len(items)} items, "
+        + ("pull order: priority, then board position)" if order == "priority" else "board position order)")
     )
     rows = [
         [
             str(item.number if item.number is not None else "-"),
+            _safe(item.priority, MAX_FIELD_CHARS) or "-",
             _safe(item.status, MAX_FIELD_CHARS) or "-",
             _safe(item.item_type, MAX_FIELD_CHARS) or "-",
             _safe(item.title, MAX_TITLE_CHARS),
@@ -1149,7 +1267,7 @@ def _board_list(ctx: _Context, args: argparse.Namespace) -> int:
         ]
         for item in shown
     ]
-    for line in render_table(["number", "status", "type", "title", "labels", "prs"], rows):
+    for line in render_table(["number", "priority", "status", "type", "title", "labels", "prs"], rows):
         print(line)
     return 0
 
@@ -1158,6 +1276,7 @@ def _card_lines(item: BoardItem) -> list[str]:
     lines = [
         f"status: {_safe(item.status, MAX_FIELD_CHARS) or '-'}",
         f"type: {_safe(item.item_type, MAX_FIELD_CHARS) or '-'}",
+        f"priority: {_safe(item.priority, MAX_FIELD_CHARS) or '-'}",
     ]
     if item.size:
         lines.append(f"size: {_safe(item.size, MAX_FIELD_CHARS)}")
@@ -1169,6 +1288,12 @@ def _card_lines(item: BoardItem) -> list[str]:
     if item.sub_total:
         lines.append(f"sub-issues: {item.sub_done}/{item.sub_total} complete")
     return lines
+
+
+def _print_design_standards_notice(detail: dict) -> None:
+    if design_standards_ignored(detail):
+        for line in backlog.design_standards_ignored_notice():
+            print(line)
 
 
 def _board_show(ctx: _Context, args: argparse.Namespace) -> int:
@@ -1187,6 +1312,7 @@ def _board_show(ctx: _Context, args: argparse.Namespace) -> int:
                 "onBoard": carded is not None,
                 "card": carded.as_json() if carded else None,
                 "issue": detail,
+                "designStandardsIgnored": design_standards_ignored(detail),
             }
         )
     if carded is None:
@@ -1200,6 +1326,7 @@ def _board_show(ctx: _Context, args: argparse.Namespace) -> int:
             print(line)
     print(f"state: {detail['state']}")
     print(f"labels: {_joined(detail['labels'])}")
+    _print_design_standards_notice(detail)
     print(f"comments: {detail['comments']}")
     print(f"url: {detail['url']}")
     print("")
@@ -1262,21 +1389,26 @@ def _board_status_for(ctx: _Context, number: int) -> BoardItem | None:
 
 def _issue_show(ctx: _Context, args: argparse.Namespace) -> int:
     number = issue_number(getattr(args, "number", None), verb="issue show")
-    detail = issue_json(get_issue(ctx.client, ctx.cfg.repo, number))
+    issue = get_issue(ctx.client, ctx.cfg.repo, number)
+    detail = issue_json(issue)
+    criteria = acceptance_criteria(str(issue.get("body") or ""))
     carded = _board_status_for(ctx, number)
     if ctx.as_json:
         return _emit(
             {
                 "verb": "issue show",
                 "issue": detail,
+                "acceptanceCriteria": [_safe(text) for text in criteria],
                 "onBoard": carded is not None,
                 "boardStatus": carded.status if carded else "",
                 "prs": list(carded.prs) if carded else [],
+                "designStandardsIgnored": design_standards_ignored(detail),
             }
         )
     print(f"issue #{number} -- {detail['title']}")
     print(f"state: {detail['state']}")
     print(f"labels: {_joined(detail['labels'])}")
+    _print_design_standards_notice(detail)
     print(f"assignees: {_joined(detail['assignees'])}")
     if carded is None:
         print(f"board status: not on the board ({ctx.cfg.owner} project {ctx.cfg.project_number})")
@@ -1291,6 +1423,12 @@ def _issue_show(ctx: _Context, args: argparse.Namespace) -> int:
     print("")
     for line in _quoted(detail["body"]):
         print(line)
+    if criteria:
+        # Numbered exactly as `issue close --evidence N=` counts them, so nobody counts by hand.
+        print("")
+        print(f"acceptance criteria ({len(criteria)}, as `issue close --evidence N=` numbers them):")
+        for n, text in enumerate(criteria, start=1):
+            print(f"  {n}. {_safe(text)}")
     return 0
 
 
@@ -1399,16 +1537,533 @@ def _issue_comment(ctx: _Context, args: argparse.Namespace) -> int:
     return _write_comment(ctx, number, _body_text(args), "issue comment")
 
 
+# --------------------------------------------------------------------------------------------
+# issue close: the ONE issue-state write, and only for verified-complete work
+# --------------------------------------------------------------------------------------------
+
+#: Matched on the START of a heading, so the singular and "Acceptance criteria (perf)" both count.
+#: "Done when" is the same statement of done in the words the owners' issue tooling writes
+#: (`### Done when` over a list), so a card filed that way is closable like any other.
+#: Not a knob: a lane that could add or rename a heading could close an issue against whichever
+#: list it liked. BOTH spellings are the director's statement of done -- an input, never an output
+#: -- so the set lives here, in code, and no flag, config, environment variable or per-repo
+#: setting can extend it. A body that has both sections yields both lists: more evidence is
+#: demanded, never less.
+AC_HEADINGS = ("acceptance criteri", "done when")
+
+_ATX_HEADING = re.compile(r"^\s{0,3}(?P<hashes>#{1,6})\s+(?P<text>.*?)\s*#*\s*$")
+_BOLD_HEADING = re.compile(r"^\s{0,3}(?:\*\*|__)(?P<text>[^*_].*?)(?:\*\*|__)\s*:?\s*$")
+_LABEL_LINE = re.compile(r"^\s{0,3}(?P<text>[A-Za-z][^:]*):\s*$")
+_FENCE_OPEN = re.compile(r"^\s{0,3}(?P<fence>`{3,}|~{3,})")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_LIST_ITEM = re.compile(
+    r"^(?P<indent>[ \t]*)(?:[-*+]|\d{1,9}[.)])\s+(?P<box>\[[ xX]\]\s+)?(?P<text>\S.*?)\s*$"
+)
+_THEMATIC_BREAK = re.compile(r"^[-*_](?:\s*[-*_])+$")
+_SETEXT_UNDERLINE = re.compile(r"^\s{0,3}(?P<rule>=+|-+)\s*$")
+#: A sub-heading INSIDE a criteria section that names what is NOT a criterion. Everything under it
+#: is skipped until the next sub-heading; any other sub-heading is part of the criteria.
+#: Matched against the WHOLE heading text, so `**Note:** run with --strict` is not one.
+_NOT_CRITERIA = frozenset(
+    {"out of scope", "not in scope", "non-goals", "non goals", "nongoals", "notes"}
+)
+
+#: Evidence that admits the criterion is NOT met. The closure RCA behind this verb is an agent that
+#: reframed failed criteria as deferrals and closed anyway. This is a TRIPWIRE, not the control --
+#: the control is one evidence line per written criterion -- so it only fires where the words are a
+#: VERDICT: at the start of the evidence, or as "deferred to <somewhere>". "Deferred tasks run on
+#: shutdown" and "Partial refunds are computed per line" are honest evidence and must pass.
+_UNMET_PHRASE = re.compile(
+    r"^\W*(?:out of scope|not (?:yet )?(?:met|done|implemented|verified|tested|applicable)|"
+    r"will be (?:done|fixed|added|handled)|tracked in|moved to|descoped|postponed|won'?t fix)\b",
+    re.IGNORECASE,
+)
+_UNMET_VERDICT = re.compile(
+    r"^\W*(?:deferred|partial(?:ly)?|n/?a|todo|tbd|skipped|pending|blocked|unmet|wontfix)"
+    r"\W*(?:$|[:;,(–—-])",
+    re.IGNORECASE,
+)
+_UNMET_ANYWHERE = re.compile(
+    r"\b(?:deferred|postponed|moved|punted|pushed) to (?:#\d|a follow|the next|next|later)",
+    re.IGNORECASE,
+)
+#: Evidence that is only a verdict says nothing about HOW the criterion was verified.
+_CONTENT_FREE = re.compile(
+    r"^\W*(?:done|yes|ok|okay|verified|complete|completed|met|pass|passes|passed|works|fixed)?\W*$",
+    re.IGNORECASE,
+)
+
+
+def _heading(line: str) -> tuple[int, str] | None:
+    """`(level, lowercased text)` for a line that opens a section, or None.
+
+    ATX headings carry their own level, 1-6. A bold-only line and a `Label:` line are level 7: they
+    sit under any ATX heading, and peer with each other.
+    """
+    match = _ATX_HEADING.match(line)
+    if match:
+        level = len(match.group("hashes"))
+    else:
+        match = _BOLD_HEADING.match(line) or _LABEL_LINE.match(line)
+        level = 7
+    if not match:
+        return None
+    return level, match.group("text").strip().strip("*_").rstrip(":").strip().lower()
+
+
+def _setext_text(line: str) -> str:
+    """The lowercased text of a line that a setext underline would make a heading, or ""."""
+    if not line.strip() or _LIST_ITEM.match(line) or _heading(line) or _FENCE_OPEN.match(line):
+        return ""
+    if len(line) - len(line.lstrip(" ")) > 3:
+        return ""
+    return line.strip().rstrip(":").strip().lower()
+
+
+_CRITERIA_WORDS = re.compile(r"acceptance criteri|done when", re.IGNORECASE)
+
+
+def has_criteria_heading(body: str) -> bool:
+    """True when the body looks like it carries an `Acceptance criteria` or `Done when` heading,
+    even an empty or oddly decorated one (`### 3. Acceptance criteria`, `> **Done when**`).
+    DELIBERATELY WIDER THAN `acceptance_criteria`: any short line outside code fences and comments
+    that names the phrase counts, so a card somebody wrote criteria on never takes the inferred
+    path. Over-reading only refuses; the operator then writes or fixes the heading."""
+    fence: str | None = None
+    for line in _HTML_COMMENT.sub("", str(body or "")).splitlines():
+        opened = _FENCE_OPEN.match(line)
+        if fence is not None:
+            closing = opened.group("fence") if opened else ""
+            if closing[:1] == fence[0] and len(closing) >= len(fence) and not line[opened.end():].strip():
+                fence = None
+            continue
+        if opened:
+            fence = opened.group("fence")
+            continue
+        decorated = line.lstrip().startswith(("#", ">", "*", "_", "-"))
+        if (decorated or len(line) <= 100) and _CRITERIA_WORDS.search(line):
+            return True
+    return False
+
+
+def inferred_criteria(evidence: dict[int, str]) -> list[str]:
+    """Delivery rule 4: a card with no criteria heading closes on criteria the builder INFERRED and
+    states with `--evidence 1=... 2=...`. Each entry is a criterion and its evidence in one line;
+    the numbers run 1..n with no gap, so the list cannot be stretched or half-stated. Empty when
+    nothing was stated."""
+    if evidence and max(evidence) != len(evidence):
+        raise BuilderGitHubError(
+            "Inferred criteria must be numbered 1..n with no gap (--evidence '1=...' --evidence '2=...'); got "
+            f"{', '.join(map(str, sorted(evidence)[:20]))}."
+        )
+    for n in sorted(evidence):
+        # The entry is the criterion AND its evidence, so a verdict can sit after the criterion
+        # ("CSV export; not implemented"): read every clause, not only the start.
+        for clause in re.split(r"[;:,.]|\s[-\u2013\u2014]\s", evidence[n]):
+            if _UNMET_PHRASE.match(clause) or _UNMET_VERDICT.match(clause):
+                raise BuilderGitHubError(
+                    f"Inferred criterion {n} says it is not met ({_safe(evidence[n], 80)!r}). State "
+                    "only what was met, with how it was verified; an unmet one means the issue is "
+                    "not complete."
+                )
+    return [evidence[n] for n in sorted(evidence)]
+
+
+def acceptance_criteria(body: str) -> list[str]:
+    """The criteria under every `Acceptance criteria` or `Done when` heading in an issue body, in order.
+
+    THE PARSER ERRS TOWARDS READING TOO MUCH. Over-reading demands evidence for one item too many,
+    which refuses loudly; under-reading closes an issue with a criterion nobody checked. So:
+
+    * a section opened at heading level L ends only at a heading of level <= L. A deeper heading or
+      a bold label inside it (`### Performance`, `**API**`) is part of the criteria, unless its
+      text says it is not (`Out of scope`, `Notes`), in which case the items under it are skipped
+      until the next sub-heading. A criteria heading deeper than the open section counts as such a
+      sub-heading, so it can never shrink the section; at the same or a shallower level it opens
+      a section of its own;
+    * a criterion is a top-level list item, or ANY checkbox item however deeply nested -- a nested
+      `- [ ]` is a criterion somebody meant to tick, and folding it into its parent would let one
+      line of evidence close several;
+    * setext headings (`Acceptance criteria` over a `---` or `===` line) count like ATX ones;
+    * fenced code (CommonMark fences: same character, at least as long) and HTML comments -- where
+      issue templates keep their hints -- are not criteria and do not open or close sections.
+    """
+    criteria: list[str] = []
+    section_level: int | None = None
+    skipping = False
+    fence: str | None = None
+    baseline: int | None = None
+    lines = _HTML_COMMENT.sub("", str(body or "")).splitlines()
+    for index, line in enumerate(lines):
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        opened = _FENCE_OPEN.match(line)
+        if fence is not None:
+            closing = opened.group("fence") if opened else ""
+            if closing[:1] == fence[0] and len(closing) >= len(fence) and not line[opened.end():].strip():
+                fence = None
+            continue
+        if opened:
+            fence = opened.group("fence")
+            continue
+        if _SETEXT_UNDERLINE.match(line) and index and _setext_text(lines[index - 1]):
+            continue  # the underline of a setext heading, already read with its text line
+        heading = _heading(line)
+        underline = _SETEXT_UNDERLINE.match(following)
+        if heading is None and underline and _setext_text(line):
+            heading = (1 if underline.group("rule")[0] == "=" else 2, _setext_text(line))
+        if heading is not None:
+            level, text = heading
+            if text.startswith(AC_HEADINGS) and (section_level is None or level <= section_level):
+                section_level, skipping, baseline = level, False, None
+            elif text.startswith(AC_HEADINGS):
+                # A matching heading DEEPER than the open section is an ordinary sub-heading of it
+                # (its text is never one of `_NOT_CRITERIA`, so this reads on). Re-opening the
+                # section at the deeper level would let the next sibling sub-heading close it and
+                # drop the items after it: the criteria would shrink.
+                skipping, baseline = False, None
+            elif section_level is not None and level <= section_level:
+                section_level = None
+            elif section_level is not None:
+                skipping = text in _NOT_CRITERIA
+                baseline = None
+            continue
+        if section_level is None or skipping:
+            continue
+        item = _LIST_ITEM.match(line)
+        if not item or _THEMATIC_BREAK.match(line.strip()):
+            continue
+        indent = len(item.group("indent").expandtabs(4))
+        if baseline is None:
+            baseline = indent
+        # Nested only when indented past the parent's marker, as Markdown nests: `- A` then ` - B`
+        # (one space) renders as two siblings, and both are criteria.
+        if indent < baseline + 2 or item.group("box"):
+            criteria.append(item.group("text"))
+    return criteria
+
+
+def parse_evidence(values: list[str]) -> dict[int, str]:
+    """`--evidence N=TEXT`, one per criterion. Malformed or repeated refuses BEFORE any request."""
+    evidence: dict[int, str] = {}
+    for raw in values:
+        number, sep, text = str(raw).partition("=")
+        number = number.strip()
+        if not sep or not number.isdecimal() or not number.isascii() or int(number) < 1:
+            raise BuilderGitHubError(
+                f"--evidence takes N=TEXT, where N is the criterion's number counting from 1 (got "
+                f"{_safe(raw, 60)!r}). `tautline issue show <n>` prints the criteria in order."
+            )
+        if int(number) in evidence:
+            raise BuilderGitHubError(
+                f"Criterion {int(number)} has --evidence more than once. Give each criterion one "
+                "line of evidence; two lines for one criterion usually means another criterion has "
+                "none."
+            )
+        evidence[int(number)] = " ".join(text.split())
+    return evidence
+
+
+def check_evidence(criteria: list[str], evidence: dict[int, str]) -> None:
+    """Every criterion has evidence, no evidence names a criterion that is not there, and none of
+    it says the criterion is unmet. ONE-TO-ONE BY CONSTRUCTION: evidence is keyed by number, so N
+    lines can never be stretched to cover N+1 criteria."""
+    extra = sorted(n for n in evidence if n > len(criteria))
+    if extra:
+        raise BuilderGitHubError(
+            f"--evidence names criteria {', '.join(map(str, extra))}, but the issue has only "
+            f"{len(criteria)}. Number them as `tautline issue show <n>` lists them."
+        )
+    missing = [n for n in range(1, len(criteria) + 1) if not evidence.get(n)]
+    if missing:
+        lines = "\n  ".join(f"{n}. {_safe(criteria[n - 1])}" for n in missing)
+        raise BuilderGitHubError(
+            "Not every acceptance criterion has evidence, so this issue is not verified "
+            f"complete. Missing:\n  {lines}\nAdd --evidence N=<how it was verified> for each, or "
+            "leave the issue open."
+        )
+    for n, text in sorted(evidence.items()):
+        if _CONTENT_FREE.match(text):
+            raise BuilderGitHubError(
+                f"The evidence for criterion {n} ({_safe(text, 40)!r}) is a verdict, not evidence. "
+                "Say how it was verified: the test, command, file or observation that shows it."
+            )
+        if _UNMET_PHRASE.match(text) or _UNMET_VERDICT.match(text) or _UNMET_ANYWHERE.search(text):
+            raise BuilderGitHubError(
+                f"The evidence for criterion {n} says it is not met ({_safe(text, 80)!r}). A "
+                "deferred, partial or not-applicable criterion is an unmet one, and an issue with "
+                "an unmet criterion is not complete. Finish it, or leave the issue open and ask "
+                "the operator -- changing the criteria is a human decision."
+            )
+
+
+def require_merged(client: _Client, repo: str, number: int, issue: int) -> None:
+    """The PR is merged AND says which issue it built, so a typo'd or unrelated PR cannot stand in."""
+    payload = client._http("GET", f"/repos/{_seg(repo)}/pulls/{number}")
+    if not isinstance(payload, dict):
+        raise BuilderGitHubError(f"GitHub did not return PR #{number} as an object.")
+    if payload.get("merged") is not True:
+        raise BuilderGitHubError(
+            f"PR #{number} in {repo} is not merged, so the work is not built yet. Close the issue "
+            "after the PR lands."
+        )
+    text = f"{payload.get('title') or ''}\n{payload.get('body') or ''}"
+    if not re.search(rf"(?:#|/issues/){issue}(?!\d)", text):
+        raise BuilderGitHubError(
+            f"PR #{number} is merged but never mentions issue #{issue} in its title or body, so "
+            f"nothing ties it to this item. Name the PR that built #{issue}, or add `Refs "
+            f"#{issue}` to that PR's body."
+        )
+
+
+def verification_comment(
+    criteria: list[str],
+    evidence: dict[int, str],
+    prs: list[int],
+    standards: backlog.DesignStandardsRecord | None = None,
+    inferred: bool = False,
+) -> str:
+    lines = [
+        "Verified complete: every acceptance criterion is met. Closing as completed.",
+        "",
+        "Built in: " + ", ".join(f"#{pr}" for pr in prs),
+        "",
+        "Inferred acceptance criteria (no heading on the card; delivery rule 4), each with how it was met:"
+        if inferred
+        else "Acceptance criteria:",
+    ]
+    for n, criterion in enumerate(criteria, start=1):
+        lines.append(f"- [x] {n}. {criterion}")
+        if not inferred:
+            lines.append(f"  Evidence: {evidence[n]}")
+    if standards:
+        lines.append("")
+        lines.append(design_standards_line(standards))
+    return "\n".join(lines)
+
+
+def design_standards_line(standards: backlog.DesignStandardsRecord) -> str:
+    """One line for the verification comment: what the item's thread records of the
+    design-standards procedure, including that it records nothing yet."""
+    label = backlog.DESIGN_STANDARDS_IGNORED_LABEL
+    ids = ", ".join(standards["standards"])
+    if standards["analysis"] is None:
+        return (
+            f"Design standards ({label}): no root-cause analysis on this item yet; the "
+            "design-standards process runs apart from delivery."
+        )
+    if standards["pull_request"] is None:
+        return (
+            f"Design standards ({label}): root-cause analysis on this item names {ids or 'no DS-N'}; "
+            "no Tautline pull request linked yet (the design-standards process runs apart from "
+            "delivery)."
+        )
+    return (
+        f"Design standards ({label}): root-cause analysis on this item names {ids}; "
+        f"Tautline fix: {standards['pull_request']}"
+    )
+
+
+def design_standards_record(
+    client: _Client, repo: str, number: int
+) -> backlog.DesignStandardsRecord:
+    """What a `design-standards-ignored` item's thread records of the procedure in `tautline
+    standards` (a comment that says "root cause" and names a `DS-N`; a link to the Tautline pull
+    request). Read-only, and NEVER a gate: the operator ruled (2026-10-27) that delivery does not
+    stop for the design-standards process, which runs apart from it. A missing record is reported
+    on stderr and in the verification comment, and the close goes ahead."""
+    return backlog.design_standards_rca(
+        str(c.get("body") or "") for c in list_comments(client, repo, number)
+    )
+
+
+def design_standards_missing_notice(number: int, standards: backlog.DesignStandardsRecord) -> str | None:
+    """The stderr line for a labelled close whose thread lacks part of the record; None when the
+    record is complete."""
+    label = backlog.DESIGN_STANDARDS_IGNORED_LABEL
+    if standards["analysis"] is None:
+        return (
+            f"design standards: #{number} is labelled `{label}` and no comment on it is a root-cause "
+            "analysis (one that says \"root cause\" and names a `DS-N`); closed anyway -- the "
+            "design-standards process runs apart from delivery. See `tautline standards`."
+        )
+    if standards["pull_request"] is None:
+        ids = ", ".join(standards["standards"]) or "no DS-N"
+        return (
+            f"design standards: #{number} names {ids} but no Tautline pull request is linked yet "
+            f"(https://github.com/{backlog.DESIGN_STANDARDS_REPO_SLUG}/pull/N); closed anyway -- the "
+            "design-standards process runs apart from delivery."
+        )
+    return None
+
+
+def _issue_close(ctx: _Context, args: argparse.Namespace) -> int:
+    # EVERY CHECK BEFORE ANY WRITE. A refusal at any step leaves the issue exactly as it was.
+    number = issue_number(getattr(args, "number", None), verb="issue close")
+    evidence = parse_evidence(getattr(args, "evidence", None) or [])
+    prs = [issue_number(v, verb="issue close --pr") for v in (getattr(args, "pr", None) or [])]
+    if not prs:
+        raise BuilderGitHubError(
+            "`tautline issue close` needs --pr N: the merged pull request that built this item "
+            "(repeatable). Built means merged."
+        )
+    issue = get_issue(ctx.client, ctx.cfg.repo, number)
+    if "pull_request" in issue:
+        raise BuilderGitHubError(f"#{number} is a pull request, not an issue.")
+    if str(issue.get("state") or "") != "open":
+        raise BuilderGitHubError(f"Issue #{number} is already closed; there is nothing to close.")
+    body_text = str(issue.get("body") or "")
+    parsed = acceptance_criteria(body_text)
+    criteria = parsed
+    inferred = False
+    if not criteria and not has_criteria_heading(body_text) and evidence:
+        criteria, inferred = inferred_criteria(evidence), True
+    if not criteria:
+        raise BuilderGitHubError(
+            f"Issue #{number} has no acceptance criteria (a list under an `Acceptance criteria` "
+            "or a `Done when` heading), so there is nothing to verify it against. If the card has "
+            "no such heading, state the criteria you inferred with `--evidence '1=...' --evidence '2=...'` "
+            "(one numbered entry per criterion, with how it was met); otherwise leave it open and ask "
+            "the operator to write them. This verb closes only verified work."
+        )
+    check_evidence(criteria, evidence)
+    for pr in prs:
+        require_merged(ctx.client, ctx.cfg.repo, pr, number)
+    # A `design-standards-ignored` item closes WITH whatever its thread records of the root-cause
+    # analysis and Tautline PR -- never blocked by it (operator ruling 2026-10-27: delivery does not
+    # stop for the design-standards process). An unlabelled item never pays for the comments read.
+    labelled = design_standards_ignored(issue_json(issue))
+    standards: backlog.DesignStandardsRecord | None = None
+    if labelled:
+        standards = design_standards_record(ctx.client, ctx.cfg.repo, number)
+        notice = design_standards_missing_notice(number, standards)
+        if notice:
+            print(notice, file=sys.stderr)
+
+    # THE EVIDENCE LANDS FIRST. A close that fails after it leaves an open issue with a comment, which
+    # a human can read; the other order could leave a closed issue with no record of why.
+    body = stamped(verification_comment(criteria, evidence, prs, standards, inferred), ctx.root)
+    comment = post_comment(ctx.client, ctx.cfg.repo, number, body)
+    comment_url = _safe(comment.get("html_url") or "", MAX_URL_CHARS)
+    # The criteria verified are the criteria closed against: a body edited since the first read
+    # (a criterion added while this ran) refuses before the close rather than after it.
+    current = get_issue(ctx.client, ctx.cfg.repo, number)
+    if (
+        str(current.get("state") or "") != "open"
+        or acceptance_criteria(str(current.get("body") or "")) != parsed
+        or (inferred and str(current.get("body") or "") != body_text)
+    ):
+        raise BuilderGitHubError(
+            f"Issue #{number} changed while it was being verified (its state or its acceptance "
+            f"criteria). The issue is still open; the evidence comment is at {comment_url}. Read "
+            "the issue again and re-run with evidence for its criteria as they are now."
+        )
+    # A label added during verification is noted, not a reason to stop: the close goes ahead and
+    # the design-standards process picks the item up from its label.
+    if not labelled and design_standards_ignored(issue_json(current)):
+        print(
+            f"design standards: #{number} was labelled `{backlog.DESIGN_STANDARDS_IGNORED_LABEL}` "
+            "while it was being verified; closed anyway -- the design-standards process runs apart "
+            "from delivery (`tautline standards`).",
+            file=sys.stderr,
+        )
+    # The state and its reason, and NOTHING else: no label, no assignee, and no project field. The
+    # card on the board is moved by whatever owns the board, never by a build lane.
+    try:
+        ctx.client._http(
+            "PATCH",
+            f"/repos/{_seg(ctx.cfg.repo)}/issues/{number}",
+            {"state": "closed", "state_reason": "completed"},
+        )
+    except BuilderGitHubError as exc:
+        # The request failing is not proof the close did not land: a timeout can follow the write.
+        # Say what the issue actually is now, not what the error implies.
+        try:
+            now = str(get_issue(ctx.client, ctx.cfg.repo, number).get("state") or "unknown")
+        except BuilderGitHubError:
+            now = "unreadable"
+        raise BuilderGitHubError(
+            f"The verification comment is on #{number} ({comment_url}) but the close request "
+            f"failed ({_safe(str(exc), 300)}); the issue now reads as {_safe(now, 20)}. Check it "
+            "before running this again, which would post a second comment."
+        ) from None
+    after = get_issue(ctx.client, ctx.cfg.repo, number)
+    state = str(after.get("state") or "")
+    reason = str(after.get("state_reason") or "")
+    if state != "closed":
+        raise BuilderGitHubError(
+            f"GitHub accepted the close of #{number} but reading it back shows it is still "
+            f"{_safe(state, 20) or 'unknown'}. The verification comment is at {comment_url}; check "
+            "the issue before relying on it."
+        )
+    if acceptance_criteria(str(after.get("body") or "")) != parsed or (
+        inferred and str(after.get("body") or "") != body_text
+    ):
+        raise BuilderGitHubError(
+            f"Issue #{number} closed, but its acceptance criteria changed during the close, so the "
+            f"evidence at {comment_url} no longer covers them. Reopen it, or verify the new "
+            "criteria with a comment."
+        )
+    if reason != "completed":
+        raise BuilderGitHubError(
+            f"Issue #{number} reads back closed as {_safe(reason, 40) or 'no reason'!r}, not "
+            "'completed'. Check the issue; it should say the work is done."
+        )
+    url = _safe(after.get("html_url") or "", MAX_URL_CHARS)
+    if ctx.as_json:
+        return _emit(
+            {
+                "verb": "issue close",
+                "number": number,
+                "url": url,
+                "state": state,
+                "stateReason": reason,
+                "prs": prs,
+                "criteria": len(criteria),
+                "inferred": inferred,
+                "commentUrl": comment_url,
+                "verified": True,
+                "designStandards": (
+                    {
+                        "standards": list(standards["standards"]),
+                        "pullRequest": standards["pull_request"],
+                    }
+                    if standards
+                    else None
+                ),
+            }
+        )
+    kind = "inferred criteria" if inferred else "criteria"
+    print(f"close: #{number} {url} (completed, {len(criteria)} {kind} verified)")
+    print(f"evidence: {comment_url}")
+    if standards:
+        ids = ", ".join(standards["standards"]) or "no DS-N named"
+        fix = standards["pull_request"] or "no Tautline pull request linked yet"
+        print(f"design standards: {ids}; Tautline fix: {fix}")
+    return 0
+
+
 def issue_command(args: argparse.Namespace) -> int:
     def handler(args: argparse.Namespace) -> int:
-        ctx = _context(args)
         action = args.action
+        # A flag the action ignores is a flag somebody thinks did something. Refuse it.
+        if action != "close" and (getattr(args, "pr", None) or getattr(args, "evidence", None)):
+            raise BuilderGitHubError("--pr and --evidence belong to `tautline issue close` only.")
+        if action == "close" and (
+            getattr(args, "body", None) is not None or getattr(args, "body_file", None)
+        ):
+            raise BuilderGitHubError(
+                "`tautline issue close` writes its own comment from --evidence; --body and "
+                "--body-file belong to `issue comment`."
+            )
+        ctx = _context(args)
         if action == "show":
             return _issue_show(ctx, args)
         if action == "comments":
             return _issue_comments(ctx, args)
         if action == "find":
             return _issue_find(ctx, args)
+        if action == "close":
+            return _issue_close(ctx, args)
         return _issue_comment(ctx, args)
 
     return _run(f"issue {getattr(args, 'action', '')}", handler, args)
@@ -1525,6 +2180,7 @@ def debt_command(args: argparse.Namespace) -> int:
 
 __all__ = [
     "BuilderGitHubError",
+    "acceptance_criteria",
     "CACHE_PATH",
     "CACHE_TTL_SECONDS",
     "MAX_PAGES",

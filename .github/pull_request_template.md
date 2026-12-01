@@ -12,6 +12,8 @@ Backlog: <item-id>
 - [ ] Different-model-family review completed; reviewer/model and outcome noted below.
 - [ ] Critical/P1 findings resolved and fixes verified.
 
+The two independent reviews may run in parallel.
+
 Reviewers/models (effort when known), reviewed scope, findings and fixes:
 
 `scripts/validate.sh` aliases the same suite; do not run both for duplicate evidence.

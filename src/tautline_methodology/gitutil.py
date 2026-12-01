@@ -21,8 +21,8 @@ def infer_repo_slug(target: Path) -> str:
     if not remote:
         return "<owner>/<repo>"
     patterns = [
-        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/.]+)(?:\.git)?$",
-        r"(?P<owner>[^/:]+)/(?P<repo>[^/.]+)(?:\.git)?$",
+        r"github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/]+?)(?:\.git)?/?$",
+        r"(?P<owner>[^/:]+)/(?P<repo>[^/]+?)(?:\.git)?/?$",
     ]
     for pattern in patterns:
         match = re.search(pattern, remote)

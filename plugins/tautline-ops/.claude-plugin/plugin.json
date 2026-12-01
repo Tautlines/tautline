@@ -2,8 +2,8 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "tautline-ops",
   "displayName": "Tautline Delivery Ops",
-  "version": "0.150.1",
-  "description": "Claude Code package for database migration collision repair, with iteration-review rendering assets.",
+  "version": "0.152.0",
+  "description": "Claude Code package for database migration collision repair and the scheduled Build heartbeat, with iteration-review rendering assets.",
   "author": {
     "name": "Minervit",
     "url": "https://github.com/tautlines"

@@ -43,6 +43,8 @@ from tautline_methodology import (
     stakeholder_question,
 )
 
+from _design_standards import real_design_standards
+
 SITE = "https://team.atlassian.net"
 EMAIL = "someone@example.invalid"
 TOKEN = "ATATT3xFfGF0-NOT-A-REAL-TOKEN-abc123"
@@ -198,11 +200,12 @@ def _issue(number: int, title: str, *, labels=("backlog",), state="open") -> dic
     }
 
 
-def _jira_issue(key: str, summary: str, category: str = "new") -> dict:
+def _jira_issue(key: str, summary: str, category: str = "new", *, labels=()) -> dict:
     return {
         "key": key,
         "fields": {
             "summary": summary,
+            "labels": list(labels),
             "status": {"statusCategory": {"key": category}},
             "description": {
                 "type": "doc",
@@ -1568,7 +1571,7 @@ def test_the_adapter_stays_in_budget_with_both_optional_blocks_and_many_rules():
             assert line in text
         for norm in lean.PROCESS_NORMS:
             assert norm in text
-        assert "further project rule(s) preserved" in text
+        assert "further project rule(s) omitted for the size cap" in text
 
 
 # ================================================================================================
@@ -1716,3 +1719,186 @@ def test_the_verb_is_registered_and_reachable():
     )
     assert result.returncode == 0, result.stderr
     assert "{list,add,take,done}" in result.stdout
+
+
+# ================================================================================================
+# labels: the design-standards-ignored marker reaches the agent on every provider
+# ================================================================================================
+
+IGNORED = backlog.DESIGN_STANDARDS_IGNORED_LABEL
+
+
+def test_the_label_constant_is_the_one_the_standards_file_names():
+    assert IGNORED == "design-standards-ignored"
+    assert f"`{IGNORED}`" in real_design_standards()
+
+
+def test_an_item_built_without_labels_has_none():
+    assert backlog.Item(id="x", title="t").labels == ()
+
+
+def test_local_reads_a_labels_line_from_the_item_file(local, tmp_path):
+    item = local.add("Search box", "Labels: Bug, design-standards-ignored,, ui ")
+    assert item.labels == ("Bug", "design-standards-ignored", "ui")
+    assert next(iter(local.list())).labels == ("Bug", "design-standards-ignored", "ui")
+
+
+def test_local_labels_key_is_case_insensitive_and_only_the_first_line_counts(local, tmp_path):
+    item = local.add("Search box")
+    path = tmp_path / "ready" / f"{item.id}.md"
+    path.write_text("# Search box\n\nLABELS: first\nLabels: second\n", encoding="utf-8")
+    assert next(iter(local.list())).labels == ("first",)
+
+
+def test_local_item_without_a_labels_line_has_no_labels(local):
+    local.add("Plain", "the spec mentions labels: in prose only after other words")
+    assert next(iter(local.list())).labels == ()
+
+
+@pytest.mark.parametrize(
+    "line", ["Labels: x, y", "- Labels: x, y", "* Labels: x, y", "**Labels:** x, y", "**Labels**: x, y"]
+)
+def test_local_labels_accepts_the_markdown_spellings_a_spec_uses(line):
+    assert backlog.local_labels(f"# Title\n\n{line}\n\nBody.\n") == ("x", "y")
+
+
+def test_local_labels_ignore_fenced_code_and_later_sections():
+    fenced = "# Title\n\n```yaml\nlabels: design-standards-ignored\n```\n"
+    later = "# Title\n\nIntro.\n\n## Example\n\nLabels: design-standards-ignored\n"
+    assert backlog.local_labels(fenced) == ()
+    assert backlog.local_labels(later) == ()
+
+
+def test_local_add_reports_the_labels_the_file_will_be_read_back_with(local):
+    added = local.add("Search box", f"  Labels: {IGNORED}")
+    assert added.labels == next(iter(local.list())).labels == (IGNORED,)
+
+
+def test_local_take_keeps_the_labels(local):
+    local.add("Search box", f"Labels: {IGNORED}")
+    assert local.take().labels == (IGNORED,)
+
+
+def test_github_reads_issue_labels_on_list_and_after_take(gh, http):
+    http.route(
+        "GET /repos/acme/demo/issues",
+        [_issue(7, "Marked", labels=("backlog", IGNORED)), _issue(8, "Plain")],
+    )
+    marked, plain = gh.list()
+    assert IGNORED in marked.labels and "backlog" in marked.labels
+    assert IGNORED not in plain.labels
+
+    taken = _issue(7, "Marked", labels=("backlog", "in-progress", IGNORED))
+    http.route("GET /user", {"login": "octocat"})
+    http.route("POST /repos/acme/demo/issues/7/labels", [])
+    http.route("PATCH /repos/acme/demo/issues/7", taken)
+    http.route("GET /repos/acme/demo/issues/7", taken)
+    assert IGNORED in gh.take("7").labels
+
+
+def test_jira_requests_and_reads_the_labels_field(jira, http):
+    http.route(
+        "GET /rest/api/3/search/jql",
+        {"issues": [_jira_issue("PROJ-1", "Marked", labels=(IGNORED, "ui"))], "isLast": True},
+    )
+    (item,) = jira.list()
+    assert item.labels == (IGNORED, "ui")
+    assert "labels" in urllib.parse.parse_qs(http.calls[0]["query"])["fields"][0].split(",")
+
+
+def test_jira_read_back_after_take_carries_the_labels(jira, http):
+    http.route(
+        "GET /rest/api/3/issue/PROJ-3/transitions",
+        {"transitions": [{"id": "31", "name": "In Progress", "isGlobal": False}]},
+    )
+    http.route("POST /rest/api/3/issue/PROJ-3/transitions", None)
+    http.route(
+        "GET /rest/api/3/issue/PROJ-3",
+        _jira_issue("PROJ-3", "Moving", "indeterminate", labels=(IGNORED,)),
+    )
+    assert jira.take("PROJ-3").labels == (IGNORED,)
+    read_back = [c for c in http.calls if c["path"] == "/rest/api/3/issue/PROJ-3" and c["method"] == "GET"]
+    assert "labels" in urllib.parse.unquote_plus(read_back[0]["query"])
+
+
+def test_jira_tolerates_a_missing_or_malformed_labels_field(jira):
+    assert jira._item({"key": "PROJ-1", "fields": {"summary": "s"}}).labels == ()
+    assert jira._item({"key": "PROJ-1", "fields": {"labels": "ui"}}).labels == ()
+    assert jira._item({"key": "PROJ-1", "fields": {"labels": ["ui", 3, ""]}}).labels == ("ui",)
+
+
+def test_list_marks_a_labelled_item_and_leaves_the_columns_alone():
+    items = [
+        backlog.Item(id="a", title="Plain"),
+        backlog.Item(id="bb", title="Marked", labels=("ui", IGNORED)),
+    ]
+    assert backlog._table(items) == [
+        "a   ready        Plain",
+        "bb  ready        [design-standards-ignored] Marked",
+    ]
+
+
+def test_the_list_marker_survives_the_title_cap():
+    (line,) = backlog._table([backlog.Item(id="a", title="T" * 300, labels=(IGNORED,))])
+    assert "  [design-standards-ignored] TTT" in line
+    assert line.endswith("..."), "the TITLE is what the cap shortens, never the marker"
+
+
+def test_the_marker_match_ignores_case_and_padding():
+    assert backlog.is_design_standards_ignored((" Design-Standards-Ignored ",))
+    assert not backlog.is_design_standards_ignored(("design-standards",))
+
+
+def test_local_command_marks_in_list_and_prints_the_notice_on_take(tmp_path, capsys, monkeypatch):
+    # The full notice, which names the procedure, is what an installation carrying the design
+    # standards prints; tests/test_design_standards_notice.py covers one that does not.
+    standards = tmp_path / "design-standards.md"
+    standards.write_text("# Design standards\n", encoding="utf-8")
+    monkeypatch.setattr(lean, "DESIGN_STANDARDS_PATH", standards)
+    _write_config(tmp_path, provider="local")
+    assert backlog.backlog_command(_namespace(tmp_path, "add", "Search box", f"Labels: {IGNORED}")) == 0
+    capsys.readouterr()
+    assert backlog.backlog_command(_namespace(tmp_path, "list")) == 0
+    assert "[design-standards-ignored] Search box" in capsys.readouterr().out
+
+    assert backlog.backlog_command(_namespace(tmp_path, "take")) == 0
+    lines = capsys.readouterr().out.splitlines()
+    notice = [line for line in lines if line.startswith("design_standards_ignored: ")]
+    assert 2 <= len(notice) <= 3
+    text = " ".join(notice)
+    assert "tautline standards" in text and "root-cause" in text
+    assert lines[-len(notice) :] == notice, "the notice comes after the existing take output"
+    assert any(line.startswith("Backlog: ") for line in lines[: -len(notice)])
+
+
+def test_an_unlabelled_item_prints_no_notice_and_no_marker(tmp_path, capsys):
+    _write_config(tmp_path, provider="local")
+    assert backlog.backlog_command(_namespace(tmp_path, "add", "Plain")) == 0
+    assert backlog.backlog_command(_namespace(tmp_path, "list")) == 0
+    assert backlog.backlog_command(_namespace(tmp_path, "take")) == 0
+    assert "design-standards-ignored" not in capsys.readouterr().out
+
+
+def test_github_command_take_prints_the_notice_for_a_labelled_issue(tmp_path, capsys, github_env, http):
+    _write_config(tmp_path, provider="github", repo="acme/demo")
+    taken = _issue(4, "Marked", labels=("backlog", "in-progress", IGNORED))
+    http.fail("GET /user", 403, {"message": "Resource not accessible by integration"})
+    http.route("POST /repos/acme/demo/issues/4/labels", [])
+    http.route("GET /repos/acme/demo/issues/4", taken)
+    assert backlog.backlog_command(_namespace(tmp_path, "take", "4")) == 0
+    assert "design_standards_ignored: " in capsys.readouterr().out
+
+
+def test_jira_command_take_prints_the_notice_only_for_a_labelled_issue(tmp_path, capsys, jira_env, http):
+    _write_config(tmp_path, provider="jira", site=SITE, project="PROJ")
+    http.route(
+        "GET /rest/api/3/issue/PROJ-3/transitions",
+        {"transitions": [{"id": "31", "name": "In Progress", "isGlobal": False}]},
+    )
+    http.route("POST /rest/api/3/issue/PROJ-3/transitions", None)
+    http.route(
+        "GET /rest/api/3/issue/PROJ-3",
+        _jira_issue("PROJ-3", "Moving", "indeterminate", labels=(IGNORED,)),
+    )
+    assert backlog.backlog_command(_namespace(tmp_path, "take", "PROJ-3")) == 0
+    assert "design_standards_ignored: " in capsys.readouterr().out

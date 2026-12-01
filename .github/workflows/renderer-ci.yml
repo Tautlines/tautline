@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   renderer:
-    # Local hardware, on operator instruction 2026-08-02 ("no more billed hosted runs"), superseding
+    # Local hardware, on operator instruction 2026-08-02 (no run billed on hosted runners), superseding
     # the earlier call to leave it hosted because there was no bill worth saving.
     #
     # An unset CI_RUNNER_LABEL on THIS repo now FAILS the run: there it means the local runner was

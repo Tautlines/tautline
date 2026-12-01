@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shlex
 import sys
 import tarfile
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
@@ -610,29 +612,93 @@ def telemetry_salt() -> bytes:
     longer exists on disk, silently forking that lane's lane_id). The fd is opened 0600 at
     creation, so the secret is never even briefly readable by group/other."""
     path = telemetry_salt_path()
-    for _attempt in range(2):
+    for _attempt in range(3):
         try:
-            existing = path.read_bytes()
+            existing: bytes | None = path.read_bytes()
         except FileNotFoundError:
-            existing = b""
-        if len(existing) == 32:
+            existing = None
+        if existing is not None and len(existing) == 32:
             return existing
-        if existing:
-            # Corrupt/truncated salt (crash mid-first-write): discard and recreate. lane_ids
-            # derived from a corrupt salt were never valid, so regeneration is safe recovery.
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        if existing is not None:
+            # Corrupt/truncated salt, EMPTY included (an older release created the file first and
+            # wrote it second, so a crash in between left 0 bytes and every later call exited):
+            # discard and recreate. lane_ids derived from a corrupt salt were never valid, so
+            # regeneration is safe recovery. Under a lock, so two recoverers cannot each discard
+            # the other's fresh salt.
+            with _telemetry_salt_recovery_lock(path):
+                try:
+                    current: bytes | None = path.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                if current is not None and len(current) == 32:
+                    return current
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            continue  # another process won the create race; loop back and read its salt
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(os.urandom(32))
-        return path.read_bytes()
+        salt = os.urandom(32)
+        if _publish_telemetry_salt(path, salt):
+            return salt
+        # Another process published first; loop back and read its salt.
     raise SystemExit(f"could not create or read telemetry salt: {path}")
+
+@contextlib.contextmanager
+def _telemetry_salt_recovery_lock(path: Path) -> Iterator[None]:
+    """Advisory lock beside the salt for the recovery path only. Without fcntl, or when the lock
+    cannot be taken, the body runs unlocked as before."""
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        yield
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path.with_name(f".{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
+
+def _publish_telemetry_salt(path: Path, salt: bytes) -> bool:
+    """Make `salt` the file at `path` whole or not at all; False when another process won.
+
+    Written to a private temp file first and hard-linked into place, so a crash can never leave a
+    partial salt where readers look. A filesystem without hard links falls back to the exclusive
+    create used before."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(salt)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            pass  # no hard links here
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(salt)
+    return True
 
 def instrumentation_seq_state_path(lane_id: str) -> Path:
     return telemetry_state_dir() / "lane-seq" / f"{lane_id}.json"
@@ -958,16 +1024,13 @@ def load_claude_settings(settings_path: Path) -> dict:
     return {}
 
 def write_claude_settings(settings_path: Path, settings: dict) -> None:
+    from tautline_methodology.util import write_text_atomic
+
     settings_path = settings_path.expanduser()
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(settings, indent=2, sort_keys=True) + "\n"
-    tmp_path = settings_path.with_name(f".{settings_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    try:
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, settings_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+    # Settings can hold tokens in the env block: the shared writer keeps the temp file owner-only
+    # until it takes the file's own mode, and writes through a dotfiles-managed symlink.
+    write_text_atomic(settings_path, payload, follow_symlink=True)
 
 def lane_status_declared_claim_branch(entry: Path) -> str | None:
     """The branch a claimed backlog item declares, or None. Runs on the session-start path, so an

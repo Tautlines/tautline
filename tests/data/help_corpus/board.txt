@@ -1,12 +1,14 @@
 usage: tautline board [-h] [--target TARGET] [--status NAME] [--type NAME]
-                      [--label NAME] [--text SUBSTR] [--all] [--json]
-                      [--fresh]
+                      [--label NAME] [--text SUBSTR] [--all] [--position]
+                      [--json] [--fresh]
                       {list,show,fields} [number]
 
 positional arguments:
-  {list,show,fields}  list: the board in its own position order. show: one
-                      card plus its issue body. fields: the LIVE Status/Item
-                      Type option names, so nothing has to guess a column.
+  {list,show,fields}  list: the cards in pull order -- highest priority first,
+                      board position within a priority (--position for the raw
+                      board order). show: one card plus its issue body.
+                      fields: the LIVE Status/Item Type/Priority option names,
+                      so nothing has to guess a column.
   number              The issue number, for `show`.
 
 options:
@@ -19,5 +21,8 @@ options:
   --text SUBSTR       Only titles containing this substring.
   --all               Include the statuses `builderGithub.hiddenStatuses`
                       hides (Done, by default).
+  --position          list: the board's raw position order, ignoring priority.
+                      Default is pull order: `builderGithub.priorityField`
+                      (Priority) first, board position within a priority.
   --json              Emit a stable JSON envelope.
   --fresh             Bypass the 5-minute board cache and re-read the project.

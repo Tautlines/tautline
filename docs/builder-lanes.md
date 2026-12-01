@@ -17,17 +17,39 @@ Every command takes `--target <dir>`. `board` and `issue` take `--json` for a st
 
 | Command | What it does | Its own flags |
 | --- | --- | --- |
-| `tautline board list` | The board in its own position order | `--status NAME` (repeatable; naming a hidden status also unhides it), `--type NAME`, `--label NAME`, `--text SUBSTR`, `--all` |
+| `tautline board list` | The cards in pull order: highest priority first (`builderGithub.priorityField`, default Priority), board position within a priority | `--status NAME` (repeatable; naming a hidden status also unhides it), `--type NAME`, `--label NAME`, `--text SUBSTR`, `--all`, `--position` (raw board order) |
 | `tautline board show <n>` | One card plus its issue body | the same filters, though only `--fresh` changes anything |
 | `tautline board fields` | The LIVE Status / Item Type option names, so nothing has to guess a column | — |
 | `tautline issue show <n>` | Body, state, labels, assignees and board status | — |
 | `tautline issue comments <n>` | The thread, oldest first | `--last K` |
 | `tautline issue find` | Issues by label and text | `--label L` (repeatable, filtered server-side), `--text Q` (substring over title and body, applied after the fetch), `--state open\|closed\|all` |
 | `tautline issue comment <n>` | Post one stamped comment | `--body BODY` or `--body-file FILE` |
+| `tautline issue close <n>` | Close a built, verified issue as completed: posts one stamped comment listing each acceptance criterion with its evidence, then closes it and reads the state back | `--pr N` (repeatable, at least one; each must be merged and mention the issue — the roll-up PR, when one landed the work), `--evidence N=TEXT` (one per criterion, numbered as `issue show` lists them) |
 | `tautline debt file` | Create one debt issue | `--title TITLE`, `--body BODY` or `--body-file FILE`, `--refs N` (repeatable; rendered as `Refs #N`) |
 
 Notice what is absent: **nothing here writes to the board.** A builder reads the board and writes
 to issues. Moving a card, changing a status field, or editing a project is a human decision.
+
+`issue close` is the only verb that changes an issue's state, and it closes only verified work.
+Before it writes anything it refuses an issue whose `Acceptance criteria` or `Done when` heading has
+no list under it (both headings are read, and a body with both yields both lists; the set is fixed
+in code, never configurable), a criterion with no evidence, evidence for a criterion that is not
+there, evidence that admits the criterion is unmet (deferred, partial, N/A) or is only a verdict
+("done"), and a `--pr` that is not merged or does not mention the issue. It re-reads the issue just
+before closing and refuses if the criteria changed while it ran. It does not move the card:
+whatever owns the board does that. A GitHub project's built-in "Item closed" workflow also moves
+cards when an issue closes, so turn that off if something else is meant to own the board.
+
+Two cases are not refusals:
+
+- **A card with no criteria heading at all** closes on criteria the builder infers. Pass them as
+  numbered `--evidence '1=...' --evidence '2=...'` entries with no gaps, each stating a criterion
+  and how it was met; the verification comment records them as inferred. A card that has the
+  heading but no list under it, or that has no heading and no evidence, is still refused.
+- **A `design-standards-ignored` issue** is never blocked by the design-standards process. The verb
+  looks in the thread for a root-cause comment that names a `DS-N` and for a link to the Tautline
+  pull request that fixes the cause, records what it found in the verification comment, and says on
+  stderr what is missing. Then it closes the issue.
 
 Two layers hold that line, and they are independent on purpose:
 
@@ -52,8 +74,8 @@ year is denied without anyone having to notice it exists. The predecessor guard 
 | --- | --- |
 | `status` | the whole subcommand |
 | `pr` | every action, *minus* `--add-project` / `--remove-project` / `--project`, `--milestone`, `--add-label` / `--remove-label` / `--label` (and `-p` / `-m` / `-l` on `create` and `edit`) — a pull request is a board item, so those flags are board and label writes by another door |
-| `run` | `list`, `view`, `watch`, `download` only — `delete` takes the logs a human was about to read, and `cancel` / `rerun` act on CI somebody is waiting on |
-| `workflow` | `view`, `list` only |
+| `run` | `list`, `view`, `watch`, `download`, and `rerun <id> --failed` (operator decision 2026-10-01) — `--failed` only touches jobs that are already red; a bare `rerun` or `rerun --job` re-runs jobs that passed, `delete` takes the logs a human was about to read, and `cancel` stops CI somebody is waiting on. On a project with protected release branches, the re-run is looked up first and refused for a release run (see *Protected release branches*) |
+| `workflow` | `view`, `list`, and the dispatches an organisation's own rules file names (none in a public install; see *An organisation's own rules*): `run <workflow-file> -R <owner/name>`, on main or a `fix/` or `work/` branch, with literal `-f`/`-F` inputs (operator decision 2026-11-04: an AI presses one product's diagnostic-suite button nightly and owns the run). The repository must be named with `-R`; any other workflow or ref, `--json` or `-F key=@file` inputs, any word carrying shell expansion (a brace list, glob, tilde or variable, which would reach `gh` as several flags), and `enable`/`disable` stay denied. The same literal-word rule now also holds for `rerun --failed`. The release rule still applies: the dispatch is looked up against the `-R` repository and refused when its ref or inputs name a protected branch |
 | `auth` | `status` only — `gh auth token` prints the operator's credential, `gh auth refresh -s project` re-scopes it to *write the board* (the App is not in that path; `gh` is authenticated as a person), and `gh auth logout` destroys it |
 | `search` | `prs` only — `gh search issues` reaches issues |
 | `repo` | `view`, `clone` only |
@@ -105,7 +127,96 @@ exits 2; on any other failure it prints nothing and execs the real `gh`.
 | Surface | On `builder-guard` exit 2 | On a CLI that predates the verb |
 | --- | --- | --- |
 | `PreToolUse` hook | probes `--help`; a deny only if it answers | exit 0, silent — Bash keeps working |
-| `gh` PATH shim | probes `--help`; a deny only if it answers | execs the real `gh`, silent |
+| `gh` / `git` PATH shims | probes `--help`; a deny only if it answers | execs the real tool, silent |
+
+### Protected release branches
+
+The rule belongs to the **repository a command acts on**. For every directory a command may run in
+(following a literal `cd`, `git -C`, `--git-dir`, `GIT_DIR=`, and `-R` / `GH_REPO=` for `gh`), the
+guard asks git for that repository's remotes. A repository named in the built-in table
+(`BUILTIN_PROTECTED_RELEASES`) has its production branches and release workflows protected
+whatever branch is checked out and whatever its adapter says. Any project can **add** branches
+and workflows in `.tautline.json`; it cannot remove the built-in ones:
+
+```json
+"release": {
+  "batched": false,
+  "protectedBranches": ["live"],
+  "workflows": ["ship"]
+}
+```
+
+`refs/heads/x` and `heads/x` mean `x`; remote-tracking names (`origin/x`) and empty lists are
+rejected. An adapter that exists but cannot be read is a **denial** for pushes, merges and re-runs,
+because the guard can no longer tell which branches it protects.
+
+When a repository is protected, a builder lane is denied every route into those branches, with the
+reason "*storefront-prod is production with real users; a human decides every release. Ask the
+operator.*" A human is never stopped: a human decides the release.
+
+| Denied for a builder | How the guard knows |
+| --- | --- |
+| `git push` naming the branch in any refspec (`HEAD:storefront-prod`, `<sha>:refs/heads/storefront-prod`, a bare `storefront-prod`, `+…`, `--force`, `--delete`, `:storefront-prod`, a glob that covers it), or through an alias for `push` | the command text, and git's alias config |
+| `git push --all` / `--branches` / `--mirror`, and `git push origin :` (matching) when a local protected branch exists | the command text, and the local branches |
+| a push that does not name its destination (`git push`, `git push origin`) when the current branch is protected or tracks a protected branch (under `push.default` `simple` or `upstream`), when `matching` would send a local protected branch, or when `remote.*.push` / `remote.*.mirror` maps to it; `git push origin HEAD` when HEAD is protected; `git push origin <branch>` when `push.default=upstream` maps it to a protected branch | asks git: the current branch and push config |
+| `gh workflow run\|enable\|disable` of a release workflow (by name, file or path), or any dispatch `--ref` a protected branch | the command text |
+| `gh run rerun <id> --failed` of a release-workflow run or a run on a protected branch | asks GitHub which workflow and branch the run belongs to |
+| `gh pr merge` (including `--auto`) of a pull request whose base is protected | asks GitHub for the pull request's base |
+| `gh api` approving `pending_deployments`, writing environments, deployment policies, rulesets, branch protection, deployments or merges, or writing any path that names the protected branch (a ref update) | the command text (every `gh api` write is denied anyway; this gives the release reason) |
+
+A lookup that fails or runs out of its time budget, or a target the hook cannot read
+(`git push origin "$BRANCH"`, a run id from a substitution, `cd "$X" && git push`), is **denied**,
+and so is a lookup an earlier command on the same line invalidated (`git checkout storefront-prod &&
+git push`, `git config push.default upstream && git push origin x`,
+`gh pr edit 7 --base storefront-prod && gh pr merge 7`): the lane runs the push on its own, or names
+its destination literally (`git push origin HEAD:my-branch`). Read-only commands earlier on the
+line (`git branch --show-current`, `git remote -v`, `git config --get`, `git checkout -b x`) change
+nothing. Reads (`git fetch`, `git log origin/storefront-prod`, `gh run list|view`), pushes and pull
+requests to every other branch, opening a pull request **into** the protected branch (that is how
+a lane asks the human) and `gh pr merge --disable-auto` stay allowed. In a protected repository the
+`gh run rerun <id> --failed` allowance costs one GitHub lookup and covers only runs the guard
+resolved as not a release; an unprotected repository pays two local git reads and nothing else.
+
+Lanes without a hook are covered by the shim directory, which carries a `git` shim beside the
+`gh` one. It asks the guard only when a word of the command line is `push`, or when the first
+non-option word is not one of git's own commands (it may be an alias for `push`, which git expands
+internally). **Branch protection on the release branch** is what holds against evasion: restrict
+who can push to it, and require a human approval on its deployment environment.
+
+The adapter keys are new in this version and an older CLI rejects them
+(`release: unknown property`), so update every machine that runs a project's lanes **before**
+adding them to that project. A repository in the built-in table needs no adapter change.
+
+### An organisation's own rules
+
+Two guard rules name repositories: the built-in protected releases above, and the single
+workflow dispatch a builder lane may press. A repository's name belongs to whoever owns it, so
+the framework ships both tables **empty**. An organisation that wants entries keeps them in
+`src/tautline_methodology/builder_guard_operator_rules.json`, beside the guard, tracked in its
+own private checkout of the framework:
+
+```json
+{
+  "schema": "tautline-builder-guard-operator-rules/v1",
+  "protectedReleases": {
+    "example-org/storefront": {
+      "branches": ["storefront-prod"],
+      "workflows": ["promote-storefront"]
+    }
+  },
+  "workflowDispatch": {"example-org/storefront": ["nightly-diagnostics.yml"]}
+}
+```
+
+The public release export never carries that file, and a test fails the gate when anything
+that does ship names a repository, branch or workflow from it. No file means no rules of this
+kind, which is what a public install has: use the adapter keys above. A file that exists and
+cannot be read or understood (a misspelt key, any key written twice, one repository written
+twice in different case, or a repository name ending in `.git` included) fails closed, like an
+unreadable adapter: every push, merge, dispatch and re-run a builder lane attempts is denied
+until it is fixed, and no dispatch is admitted. A dispatch that leaves `--ref` off is judged as running on
+`main`; a repository whose production branch is its default branch under another name must
+protect it by name.
 
 ### Residual gaps
 
@@ -127,7 +238,8 @@ makes this lane a builder; anything else is a human.
 1. **The environment variable** `TAUTLINE_ROLE=builder`.
    - Set per lane by `eval "$(tautline builder-env)"`.
    - Set machine-wide on a builder-only machine by uncommenting the example line in
-     `~/.config/minervit/methodology.env`:
+     `~/.config/tautline/tautline.env` (or the file `tautline install-cli --dry-run` names, if you
+     passed `--config-env`):
      ```sh
      export TAUTLINE_ROLE=builder
      ```
@@ -138,7 +250,9 @@ makes this lane a builder; anything else is a human.
 2. **The file** `.ai-work/lane-role` under the target, containing the single word `builder`.
    Written by `tautline lane-role builder`, which also makes sure `.ai-work/` is gitignored — a
    committed role marker would make every clone of that branch a builder lane, including a
-   human's.
+   human's. The marker covers the whole checkout: a command run from any subdirectory finds it by
+   looking upward as far as the top of the checkout, and no further, so a separate checkout
+   nested inside a marked one is its own lane.
 3. **Nothing**, which is a human. This is the default, and it is the default on every machine.
 
 The environment variable **outranks the file**. `tautline lane-role human` removes the marker and
@@ -222,8 +336,10 @@ the candidates it saw — minting against the wrong installation produces a perf
 with access to the wrong repositories, and that surfaces much later as a 404 on an endpoint that
 looks entirely correct.
 
-On a builder-only machine, put all three in `~/.config/minervit/methodology.env` (mode 0600) next
-to the commented `TAUTLINE_ROLE` line.
+On a builder-only machine, put all three in `~/.config/tautline/tautline.env` (mode 0600) next
+to the commented `TAUTLINE_ROLE` line. The launcher reads that file; an older
+`~/.config/minervit/methodology.env` is consulted only when it is missing, so an edit there does
+nothing once `tautline.env` exists.
 
 ### Proving the scope
 
@@ -330,7 +446,7 @@ Check either way with `tautline lane-role status`.
 ### Machine-wide
 
 On a machine that only ever runs builder lanes, uncomment the `TAUTLINE_ROLE` line in
-`~/.config/minervit/methodology.env` and put the three App variables beside it. Every lane on the
+`~/.config/tautline/tautline.env` and put the three App variables beside it. Every lane on the
 machine is then a builder, with no per-lane step at all.
 
 ### From an orchestrator

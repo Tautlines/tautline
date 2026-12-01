@@ -18,6 +18,7 @@ availability. `tautline --help` and each command's `--help` supply the exact arg
 | Diagnostics | `lane-status`, `doctor`, decision/event readers, GitHub budget/identity reporting, and security diagnostics. |
 | Builder operations | Purpose-built GitHub verbs, lane roles, App credentials, a Claude Bash hook, and a shell `gh` shim. Scope and limits are in [builder lanes](../builder-lanes.md). |
 | Release | Public export/sanitization, package generation, `release-tail`, and registry drift checks. [Release procedure](releases.md). |
+| Build heartbeat | A scheduled task in the Claude desktop app that becomes the builder when none is working, and otherwise checks that the builder is moving. It journals to local files, with an optional Google Chat mirror. It needs no hosted service. [Build heartbeat](build-heartbeat.md). |
 
 ## Plugin packages
 
@@ -25,14 +26,26 @@ availability. `tautline --help` and each command's `--help` supply the exact arg
 Claude package installs an advisory SessionStart report and the specialized builder hook.
 The Codex package exposes its skills; Claude hooks do not run in Codex.
 
-`tautline-ops` contains the database migration collision skill. Iteration-review renderer
-and page assets remain in the repository, but there is no current recap publishing workflow.
+`tautline-ops` holds four directories under `skills/`:
+
+- `build-heartbeat`: sets up, checks, moves and retires a scheduled Build heartbeat, and ships the
+  `build-journal` script the task calls. See [Build heartbeat](build-heartbeat.md).
+- `heartbeat-mode`: switches a computer's heartbeat between live and standby and reads the switch
+  back. Its command comes from a Build Heartbeat portal's collector, which is not part of the public
+  release, so the command is absent without one and the heartbeat still works.
+- `database-migration-collision`: repairs the numbering, snapshot and journal files when parallel
+  lanes generate colliding database migrations.
+- `iteration-review`: not a skill (it has no `SKILL.md`). It holds a standalone Remotion renderer
+  kit, an example record and a release-notes page template. Nothing in the CLI renders or publishes
+  a recap from them.
 
 ## Explicit limits
 
 There is no Stop-time completion gate, review-evidence push gate, multi-round plan review,
-automatic milestone advancement, usage accounting collector, event HTTP viewer, or automated
-release/deployment/recap messaging in the current product. Old design documents, schema fields,
+automatic milestone advancement, event HTTP viewer, or automated release, deployment or recap
+messaging in the current product. The one messaging path is the Build heartbeat's optional Google
+Chat mirror of its own journal, and the usage accounting collector exists only inside a Build
+Heartbeat portal, which is not part of the public release. Old design documents, schema fields,
 and release notes do not establish current support for those workflows.
 
 New coordination and evidence tools do not bring those requirements back. Use the project's

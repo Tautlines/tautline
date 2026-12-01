@@ -34,6 +34,7 @@
   "secret-status": "secret_status",
   "slim": "slim",
   "stakeholder-question": "stakeholder_question",
+  "standards": "design_standards",
   "sync-methodology": "sync_methodology",
   "uninstall-cli": "uninstall_cli",
   "validate-adapter": "validate_adapter",

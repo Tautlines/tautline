@@ -93,6 +93,12 @@ def _make_methodology_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
         source / "adapters" / "projects" / ".bootstrap-legacy-allowlist.json",
     )
     shutil.copy2(REPO_ROOT / "VERSION", source / "VERSION")
+    # `current` refuses a tree that is not a release (no methodology/canonical-rules.md; issue
+    # #755), so a fixture release that sync publishes into a test store carries the rules file.
+    (source / "methodology").mkdir()
+    shutil.copy2(
+        REPO_ROOT / "methodology" / "canonical-rules.md", source / "methodology" / "canonical-rules.md"
+    )
     manifest_dest = source / "plugins" / "tautline-core" / ".codex-plugin" / "plugin.json"
     manifest_dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(PLUGIN_MANIFEST, manifest_dest)

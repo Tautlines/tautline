@@ -63,6 +63,8 @@ MANAGED_USER_CONFIG_ENV_KEYS = {
     "MINERVIT_METHODOLOGY_REPO",
     "MINERVIT_CLAUDE_AUTOCOMPACT_PCT",
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "MINERVIT_METHODOLOGY_CHANNEL",
+    "TAUTLINE_METHODOLOGY_CHANNEL",
     "MINERVIT_METHODOLOGY_UPDATE_POLICY",
     "MINERVIT_METHODOLOGY_UPDATE_PINS",
     # Snapshot-store keys: both alias spellings are managed so install-cli owns (and rewrites)
@@ -119,6 +121,11 @@ FRAMEWORK_PIN_FILE = ".tautline/pin.json"
 LEGACY_FRAMEWORK_PIN_FILE = ".minervit/pin.json"
 PUBLIC_CONTRACT_MANIFEST = REPO_ROOT / "methodology" / "public-contract-manifest.json"
 PUBLIC_CONTRACT_MANIFEST_SCHEMA = "minervit-public-contract-manifest/v1"
+# The design standards ship with the framework checkout, not with any project: `tautline standards`
+# prints this one copy so every adopter's build agents read the same text. The public release
+# holds the file back (PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES); lean.DESIGN_STANDARDS_PATH is
+# the same path.
+DESIGN_STANDARDS_PATH = REPO_ROOT / "methodology" / "design-standards.md"
 PUBLIC_REFERENCE_ADAPTER_SLUG = "example-" + "saas"
 PUBLIC_RELEASE_ALLOWED_SOURCE_ADAPTERS = {f"{PUBLIC_REFERENCE_ADAPTER_SLUG}.json"}
 PUBLIC_RELEASE_PRIVATE_TERMS_ENV = "MINERVIT_PUBLIC_RELEASE_PRIVATE_TERMS"
@@ -126,6 +133,11 @@ PUBLIC_RELEASE_EXPORT_MARKER = ".minervit-public-release-export.json"
 PUBLIC_RELEASE_EXPORT_MARKER_SCHEMA = "minervit-public-release-export/v1"
 PUBLIC_RELEASE_PLACEHOLDER_ACCOUNT_IDS = {"000000000000", "111111111111", "123456789012"}
 PUBLIC_RELEASE_MAX_ISSUES_PER_RULE = 25
+# Image and font files the leak scan does not read as text. Any other file that is not UTF-8 is
+# reported as unscannable rather than skipped, so the scan never passes a file it did not read.
+PUBLIC_RELEASE_BINARY_SUFFIXES = frozenset(
+    {".png", ".gif", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf"}
+)
 RELEASE_UPDATE_DELIVERY_EXPORT_RELATIVE_PATH = "docs/releases/release-update-delivery.json"
 PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES = (
     # The framework's own self-adapter files are maintainer-lane config that
@@ -146,10 +158,27 @@ PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES = (
     # must not be session-dependent. Mirrors the boundary scan's IGNORED_PARTS.
     ".claude/",
     ".github/dependabot.yml",
+    # Deploys the Build Heartbeat portal from .minervit/build-heartbeat-dashboard/, which is
+    # excluded below. In a public copy the workflow would deploy nothing and name paths that do
+    # not exist, so it stays with the source it deploys.
+    ".github/workflows/deploy-build-heartbeat.yml",
     ".minervit-ai-delivery.json",
     ".minervit/",
     ".tautline.json",
     ".tautline/",
+    # This repository's own working backlog (the `local` provider: QUEUE.md plus one file per
+    # item under ready/, building/ and done/). Items are written quickly, by lanes, in the words
+    # of whoever raised them: they name the products, customers, computers and people a piece of
+    # work came from, quote operator rulings and cite private issue numbers. The first export
+    # attempted after two months of them was blocked by the leak scan, and the scan only knows
+    # the names on its denylist; a reviewer found several more it does not. `.tautline.json`,
+    # which is what gives these files meaning, is already excluded above, so in a public copy
+    # they were orphans. ROADMAP.md and CHANGELOG.md are the public record of direction and of
+    # what shipped.
+    "QUEUE.md",
+    "building/",
+    "done/",
+    "ready/",
     "docs/backlog/",
     "docs/productization/",
     # Read-only process history (old plans, review ledgers, RCAs) archived by the 2026-08-28
@@ -171,6 +200,18 @@ PUBLIC_RELEASE_EXPORT_EXCLUDED_PREFIXES = (
     # reuse this tuple for the ledger path.
     RELEASE_UPDATE_DELIVERY_EXPORT_RELATIVE_PATH,
     "docs/superpowers/",
+    # One owner's UI standards, in that owner's numbering and examples: held back from the public
+    # release (operator, 2026-12-01). Installs from the development repository keep them; a public
+    # install's `tautline standards` says it ships none and its adapters carry no pointer to them.
+    "methodology/design-standards.md",
+    # Its content tests quote the standards, so they stay with them.
+    "tests/test_design_standards_content.py",
+    # The builder guard's organisation-owned rules: which private repositories have production
+    # branches protected however their adapter is configured, and which workflow dispatch a
+    # lane may press. The file exists to keep those repository, branch and workflow names OUT
+    # of the framework's shipped source (builder_guard.OPERATOR_RULES_FILE), so it can never
+    # ship. A public install has no such file and so has no built-in entries.
+    "src/tautline_methodology/builder_guard_operator_rules.json",
     # Internal cross-machine campaign state: names workstations, local worktrees,
     # and local run counts. The carve TOOLING beside it (analyze/apply/model/
     # plan_core) is referenced by cli.py and by shipped release migrations, so it
@@ -2875,6 +2916,49 @@ def effective_framework_pin(data: dict, target: Path) -> tuple[dict, str]:
     return {**adapter_pin, **file_pin}, FRAMEWORK_PIN_FILE
 
 
+def methodology_update_channel(explicit: str | None = None) -> str:
+    """Machine channel; independent of trust policy and never inferred from a dev branch."""
+    channel = explicit or _managed_config_value("MINERVIT_METHODOLOGY_CHANNEL") or "stable"
+    if channel not in CLIENT_FRAMEWORK_CHANNELS:
+        raise SystemExit("methodology update channel must be stable or experimental")
+    return channel
+
+
+def sync_framework_pin(args: argparse.Namespace) -> tuple[dict, str]:
+    if hasattr(args, "_sync_selected_pin"):
+        return args._sync_selected_pin
+    pin = normalize_framework_pin(None)
+    source = "machine"
+    declared_channel = None
+    if getattr(args, "target", None) is not None:
+        if not hasattr(args, "_sync_project_context"):
+            args._sync_project_context = lane_project(args, lean_ok=True)
+        data, project_path, target = args._sync_project_context
+        pin, source = effective_framework_pin(data, target)
+        # load_project normalizes a missing channel to stable. Inspect the already
+        # validated source to distinguish that default from an explicit project choice.
+        raw = json.loads(project_path.read_text(encoding="utf-8")) if project_path else data
+        declared_channel = (raw.get("_framework") or {}).get("channel")
+        for path in (framework_pin_path(target), legacy_framework_pin_path(target)):
+            if path.is_file():
+                file_channel = (json.loads(path.read_text(encoding="utf-8")) or {}).get("channel")
+                declared_channel = file_channel or declared_channel
+                break
+    if getattr(args, "channel", None):
+        pin = {**pin, "channel": methodology_update_channel(args.channel)}
+        source = "command line"
+    elif os.environ.get(METHODOLOGY_REEXEC_TOKEN_ENV):
+        # The predecessor already selected and checked this channel. Preserve it through
+        # re-exec even when a project pin or config differs from the one-shot override.
+        pin["channel"] = methodology_update_channel()
+    else:
+        pin["channel"] = methodology_update_channel(declared_channel)
+        if not declared_channel:
+            source = "machine"
+    args._sync_selected_pin = (pin, source)
+    return pin, source
+
+
 def framework_channel_branch(channel: str) -> str:
     return FRAMEWORK_CHANNEL_BRANCHES.get(channel, "main")
 
@@ -3382,6 +3466,24 @@ def _framework_update_candidate_pinned(sha: str | None) -> bool:
     )
 
 
+def _pins_advance_instruction(sha: str | None) -> str:
+    """How to trust a newer release under the pinned policy, naming what the gate actually reads.
+
+    The pinned gate (verify_upstream_trust) consults only the pins file and the pins variable.
+    `_framework.version` in the project adapter is never read by it, so advice to edit that left
+    the update held on every sync. The file comes first because it is added to whatever the
+    variable holds, and the launcher sources the env file install-cli writes on every run, which
+    overwrites any value exported in the user's shell: only the file is a remedy that works.
+    """
+    if sha:
+        review = f"review it (git log HEAD..{sha[:12]} in the methodology checkout)"
+        commit = sha
+    else:
+        review = "review the release"
+        commit = "its full commit sha"
+    return f"{review}, then add {commit} on its own line to {METHODOLOGY_UPDATE_PINS_FILE}"
+
+
 def _framework_update_version_offer(decision: dict, probe: dict, pin: dict, version: str) -> str:
     """The trust-aware version offer, naming the FIRST command that actually takes (or unblocks) the
     update. Keys on the decision's WIP hold first, then trust policy (channel-agnostic: the upstream
@@ -3401,8 +3503,8 @@ def _framework_update_version_offer(decision: dict, probe: dict, pin: dict, vers
                 "take it with: tautline sync-methodology --target ."
             )
         return (
-            f"framework_update_offer: {version} is available; the pin names an older release. "
-            f"Edit `_framework.version` in the project adapter to {version}, then take it with: "
+            f"framework_update_offer: {version} is available; the trusted pins do not cover it "
+            f"yet: {_pins_advance_instruction(probe.get('availableSha'))}, then take it with: "
             "tautline sync-methodology --target ."
         )
     if policy == "signed":
@@ -3415,7 +3517,8 @@ def _framework_update_version_offer(decision: dict, probe: dict, pin: dict, vers
         return (
             f"framework_update_offer: {version} is available; stable-channel updates need trust "
             "set and the release pinned first: tautline install-cli --update-policy pinned, then "
-            f"set `_framework.version` to {version}, then: tautline sync-methodology --target ."
+            f"{_pins_advance_instruction(probe.get('availableSha'))}, "
+            "then: tautline sync-methodology --target ."
         )
     updates = pin.get("updatePolicy", "manual")
     return (
@@ -5788,8 +5891,8 @@ def github_budget_status(args: argparse.Namespace) -> int:
 # --- END GITHUB BUDGET STATUS -------------------------------------------------------------------
 
 
-def write_text_atomic(path: Path, content: str) -> None:
-    return util_module().write_text_atomic(path, content)
+def write_text_atomic(path: Path, content: str, *, follow_symlink: bool = False) -> None:
+    return util_module().write_text_atomic(path, content, follow_symlink=follow_symlink)
 
 
 def write_text_executable(path: Path, content: str) -> None:
@@ -5941,7 +6044,7 @@ def cut_release(args: argparse.Namespace) -> int:
             raise SystemExit(f"cut-release: tag {tag} already exists; bump VERSION or pass --force")
         cmd = ["git", "-C", str(REPO_ROOT), "tag", tag_flag, tag, "-m", f"tautline {version}"]
         if getattr(args, "force", False):
-            cmd.insert(3, "-f")
+            cmd.insert(4, "-f")  # after the `tag` subcommand: before it git reads a global option
         code, _out, err = run_command(cmd)
         if code != 0:
             raise SystemExit(f"cut-release: git tag failed: {err.strip()}")
@@ -6056,6 +6159,9 @@ def public_contract_status_for_command(name: str) -> dict:
         # them.
         "doctor",
         "red-green-check",
+        # standards: the design-standards reader. Experimental while the standards themselves are
+        # new and the RCA procedure they carry settles; the output is the markdown file verbatim.
+        "standards",
         # maintainer-mode (0.9.17): the machine-scoped standdown verb ships experimental --
         # the same introduce-as-experimental posture the snapshot verbs took -- so its output
         # and flags can settle across the sibling 0.9.18 launcher-regen escalation (which
@@ -6340,6 +6446,10 @@ def public_contract_manifest_data() -> dict:
     for path in sorted((REPO_ROOT / "methodology").rglob("*")):
         if path.name.startswith(".") or path.is_dir():
             continue
+        # The manifest describes the public contract: a file the export holds back is not in it,
+        # so the development tree and the public tree regenerate the same manifest.
+        if not public_release_export_path_included(path.relative_to(REPO_ROOT)):
+            continue
         rel_path = path.relative_to(REPO_ROOT).as_posix()
         if path.name == "public-contract-manifest.json":
             status = "stable"
@@ -6408,27 +6518,27 @@ def public_contract(args: argparse.Namespace) -> int:
     return 0
 
 
-def public_release_candidate_files(repo_root: Path = REPO_ROOT) -> list[Path]:
+def public_release_listed_paths(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Every path the export would carry, as listed: a symlink stays a symlink, a dangling one stays."""
     code, out, _err = run_command(
         ["git", "-C", str(repo_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
     )
     if code == 0 and out:
-        files = []
-        for raw in out.split("\0"):
-            if not raw:
-                continue
-            path = (repo_root / raw).resolve()
-            if path.is_file():
-                files.append(path)
-        return sorted(set(files))
+        listed = [repo_root / raw for raw in out.split("\0") if raw]
+        return sorted({path for path in listed if path.is_symlink() or path.is_file()})
     excluded = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "graphify-out"}
-    files = []
+    paths = []
     for path in repo_root.rglob("*"):
         if any(part in excluded for part in path.relative_to(repo_root).parts):
             continue
-        if path.is_file():
-            files.append(path)
-    return sorted(files)
+        if path.is_symlink() or path.is_file():
+            paths.append(path)
+    return sorted(paths)
+
+
+def public_release_candidate_files(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """The listed paths that resolve to a file, resolved and de-duplicated: contents are read once each."""
+    return sorted({path.resolve() for path in public_release_listed_paths(repo_root) if path.is_file()})
 
 
 def public_release_private_adapters(repo_root: Path = REPO_ROOT) -> list[dict]:
@@ -6602,6 +6712,47 @@ def public_release_add_issue(
     )
 
 
+def _public_release_term_regex(term: str) -> str:
+    body = re.escape(term).replace(r"\ ", r"[\s_-]+")
+    before = r"(?<!\w)" if re.match(r"\w", term[:1]) else ""
+    after = r"(?!\w)" if re.match(r"\w", term[-1:]) else ""
+    return f"(?:{before}{body}{after})"
+
+
+def _public_release_name_issues(
+    issues: list[dict],
+    seen: set[tuple[str, str, int | None, str]],
+    *,
+    rel: str,
+    shown: str,
+    what: str,
+    account_id_pattern: re.Pattern,
+    private_term_pattern: re.Pattern | None,
+) -> None:
+    """Report private terms and account-like ids in a name or a link target, at the path `shown`.
+
+    File names ship too: a backlog item or a doc named after a client leaks the name however
+    clean its contents are. `shown` is already relative, so it is recorded as is: resolving a
+    link's path would report the file it points at instead of the link."""
+    found: list[tuple[str, str]] = []
+    for account_id_match in account_id_pattern.finditer(rel):
+        if public_release_allowed_account_like_token(account_id_match.group(0), rel):
+            continue
+        found.append(("account-id", f"12-digit account-like identifier in a {what} must not ship in public repo"))
+        break
+    term_pattern = None if rel.startswith("adapters/projects/") else private_term_pattern
+    if term_pattern and (term_pattern.search(rel) or term_pattern.search(re.sub(r"[/._-]+", " ", rel))):
+        found.append(("private-product-reference", f"{what} references a real product/client adapter name"))
+    for code, message in found:
+        key = (code, shown, None, message)
+        if key in seen:
+            continue
+        if sum(1 for issue in issues if issue["code"] == code) >= PUBLIC_RELEASE_MAX_ISSUES_PER_RULE:
+            continue
+        seen.add(key)
+        issues.append({"code": code, "path": shown, "message": message})
+
+
 def public_release_issues(
     repo_root: Path = REPO_ROOT,
     private_terms_file: Path | None = None,
@@ -6704,21 +6855,76 @@ def public_release_issues(
     private_path_pattern = re.compile(PUBLIC_RELEASE_PRIVATE_ADAPTER_PATH_RE)
     account_id_pattern = re.compile(r"(?<!\d)\d{12}(?!\d)")
     url_pattern = re.compile(r"https?://[^\s\"'<>]+")
+    # A space inside a term also matches a line wrap, a hyphen or an underscore ("Acme Corp" finds
+    # "Acme\nCorp", "acme-corp" and "acme_corp"), so the whole file is searched, not each line.
+    # Each term guards only the ends that are word characters: \b never matches after a term that
+    # ends in punctuation ("Fooco Ltd."), and a term that starts with punctuation ("@acme.example")
+    # must still match right after a word character ("name@acme.example").
     private_term_pattern = (
-        re.compile(r"\b(" + "|".join(re.escape(term) for term in private_terms) + r")\b", re.I)
+        re.compile("|".join(_public_release_term_regex(term) for term in private_terms), re.I)
         if private_terms
         else None
     )
 
+    for listed in public_release_listed_paths(repo_root):
+        # The name as listed, never the resolved one: a link named after a client ships under its
+        # own name, and its stored target text ships with it.
+        try:
+            listed_rel = listed.relative_to(repo_root).as_posix()
+        except ValueError:
+            listed_rel = listed.as_posix()
+        name_args = dict(
+            account_id_pattern=account_id_pattern, private_term_pattern=private_term_pattern
+        )
+        _public_release_name_issues(
+            issues, seen, rel=listed_rel, shown=listed_rel, what="file name", **name_args
+        )
+        if listed.is_symlink():
+            try:
+                link_target = os.readlink(listed)
+            except OSError:
+                link_target = ""
+            _public_release_name_issues(
+                issues, seen, rel=link_target, shown=listed_rel, what="symbolic link target", **name_args
+            )
     for path in public_release_candidate_files(repo_root):
         try:
             rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
         except ValueError:
             rel = path.as_posix()
+        term_pattern = None if rel.startswith("adapters/projects/") else private_term_pattern
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            raw = path.read_bytes()
+        except OSError:
             continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            if path.suffix.lower() in PUBLIC_RELEASE_BINARY_SUFFIXES:
+                continue
+            # Skipping it would pass a file the scan never read. Report it, and still scan what
+            # can be decoded so a leak inside it is reported too.
+            public_release_add_issue(
+                issues,
+                seen,
+                "unscannable-file",
+                path,
+                "file is not UTF-8 text, so the leak scan cannot fully read it; convert it to "
+                "UTF-8 or remove it",
+                repo_root,
+            )
+            text = raw.decode("utf-8", errors="replace")
+        if term_pattern:
+            for term_match in term_pattern.finditer(text):
+                public_release_add_issue(
+                    issues,
+                    seen,
+                    "private-product-reference",
+                    path,
+                    "public surface references a real product/client adapter name",
+                    repo_root,
+                    text.count("\n", 0, term_match.start()) + 1,
+                )
         is_private_adapter = rel.startswith("adapters/projects/") and path.name not in PUBLIC_RELEASE_ALLOWED_SOURCE_ADAPTERS
         for lineno, line in enumerate(text.splitlines(), 1):
             # Digest fragments (a 12-digit run that is interior to a sha/git-object hex
@@ -6757,16 +6963,6 @@ def public_release_issues(
                     "live-host-in-private-adapter",
                     path,
                     "private adapter contains a URL or host-like endpoint; move adapter private before public release",
-                    repo_root,
-                    lineno,
-                )
-            if private_term_pattern and not rel.startswith("adapters/projects/") and private_term_pattern.search(line):
-                public_release_add_issue(
-                    issues,
-                    seen,
-                    "private-product-reference",
-                    path,
-                    "public surface references a real product/client adapter name",
                     repo_root,
                     lineno,
                 )
@@ -8016,13 +8212,14 @@ def release_tail(args: argparse.Namespace) -> int:
 
 def ensure_git_excludes(target: Path, patterns: list[str], label: str = "Minervit lane-local state") -> None:
     patterns = [pattern for pattern in dict.fromkeys(patterns) if pattern]
-    git_dir = run_git(target, ["rev-parse", "--git-dir"])
-    if not git_dir or git_dir == "unavailable":
+    # --git-path, not --git-dir: in a linked worktree --git-dir is the per-worktree directory,
+    # whose info/exclude git never reads; --git-path resolves to the common one it does read.
+    exclude_path = run_git(target, ["rev-parse", "--git-path", "info/exclude"])
+    if not exclude_path or exclude_path == "unavailable":
         return
-    git_path = Path(git_dir)
-    if not git_path.is_absolute():
-        git_path = target / git_path
-    exclude = git_path / "info" / "exclude"
+    exclude = Path(exclude_path)
+    if not exclude.is_absolute():
+        exclude = target / exclude
     exclude.parent.mkdir(parents=True, exist_ok=True)
     existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
     lines = {line.strip() for line in existing.splitlines()}
@@ -8636,11 +8833,63 @@ METHODOLOGY_UPDATE_SIGNERS_ENV = "MINERVIT_METHODOLOGY_UPDATE_SIGNERS"
 METHODOLOGY_UPDATE_PINS_FILE = Path.home() / ".config" / "minervit" / "methodology.update-pins"
 
 
+# How much each policy verifies. signed and pinned are equally strict, so between those two the
+# TAUTLINE_ spelling still wins, as resolve_env has always done.
+_POLICY_STRICTNESS = {"unverified": 0, "warn": 1, "pinned": 2, "signed": 2}
+_POLICY_NOTICE_SHOWN: set[str] = set()
+
+
+def _methodology_update_policy_resolution() -> tuple[str, str]:
+    """The update policy, and a notice when the configuration had to be resolved toward safety.
+
+    Both spellings are read. A value that is not a policy name (a typo such as "strict") resolves
+    to pinned, never to warn: an operator who meant to turn verification on must not get the one
+    setting that turns it off. When both spellings are set and the legacy one is stricter, it
+    wins, so following advice to export the MINERVIT_ name is not silently undone by a laxer
+    TAUTLINE_ line that install-cli wrote earlier. Unset or blank stays the old warn default.
+    """
+    util = util_module()
+    legacy_name = METHODOLOGY_UPDATE_POLICY_ENV
+    alias_name = "TAUTLINE_" + legacy_name.removeprefix("MINERVIT_")
+    alias_raw = util.resolve_env(alias_name).strip().lower()
+    if alias_raw:
+        # Blanking the alias makes resolve_env return the legacy spelling on its own.
+        legacy_raw = util.resolve_env(legacy_name, environ={**os.environ, alias_name: ""})
+    else:
+        legacy_raw = util.resolve_env(legacy_name)
+    legacy_raw = legacy_raw.strip().lower()
+    notes: list[str] = []
+    resolved: list[tuple[str, str]] = []
+    for name, raw in ((alias_name, alias_raw), (legacy_name, legacy_raw)):
+        if not raw:
+            continue
+        if raw not in _POLICY_STRICTNESS:
+            notes.append(
+                f"{name} is not a recognised update policy (signed, pinned, warn, unverified); "
+                "treating it as pinned"
+            )
+            raw = "pinned"
+        resolved.append((name, raw))
+    if not resolved:
+        # The backward-compatible default; public distribution should set signed or pinned.
+        return "warn", ""
+    policy = resolved[0][1]
+    for name, value in resolved[1:]:
+        if _POLICY_STRICTNESS[value] > _POLICY_STRICTNESS[policy]:
+            notes.append(
+                f"{name}={value} is stricter than {resolved[0][0]}={policy}; using {value}. "
+                "Set both spellings to the same value"
+            )
+            policy = value
+    return policy, "; ".join(notes)
+
+
 def methodology_update_policy() -> str:
-    policy = util_module().resolve_env(METHODOLOGY_UPDATE_POLICY_ENV).strip().lower()
-    if policy in ("signed", "pinned", "unverified", "warn"):
-        return policy
-    return "warn"  # backward-compatible default; public distribution should set signed|pinned
+    policy, note = _methodology_update_policy_resolution()
+    if note and note not in _POLICY_NOTICE_SHOWN:
+        _POLICY_NOTICE_SHOWN.add(note)
+        print(f"methodology_update_policy: {note}", file=sys.stderr)
+    return policy
 
 
 def _methodology_update_pins() -> set[str]:
@@ -8654,6 +8903,38 @@ def _methodology_update_pins() -> set[str]:
     except OSError:
         pass
     return pins
+
+
+_SSH_GOOD_SIGNATURE_RE = re.compile(r'^Good "git" signature (?:for .* )?with \S+ key (SHA256:\S+)$')
+
+
+def _normalise_signer(entry: str) -> str:
+    """An allowlist entry in the form _verified_signing_fingerprints returns."""
+    entry = entry.strip()
+    if entry.startswith("SHA256:"):
+        return entry  # an SSH key fingerprint: base64, so case matters
+    return entry.removeprefix("0x").removeprefix("0X").upper()
+
+
+def _verified_signing_fingerprints(raw: str) -> set[str]:
+    """Key fingerprints that `git verify-commit --raw` reports as having made a valid signature.
+
+    GnuPG: the VALIDSIG status line carries the signing key's fingerprint and, last, the primary
+    key's. SSH: ssh-keygen's good-signature line ends with the key's SHA256 fingerprint. Nothing
+    else in the output is trusted, because the user ID on a key is whatever its maker typed.
+    """
+    found: set[str] = set()
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "[GNUPG:]" and parts[1] == "VALIDSIG":
+            found.add(parts[2].upper())
+            if len(parts) >= 12:
+                found.add(parts[11].upper())
+            continue
+        match = _SSH_GOOD_SIGNATURE_RE.match(line.strip())
+        if match:
+            found.add(match.group(1))
+    return found
 
 
 def verify_upstream_trust(new_head: str) -> tuple[bool, str]:
@@ -8675,6 +8956,10 @@ def verify_upstream_trust(new_head: str) -> tuple[bool, str]:
     policy = methodology_update_policy()
     if policy == "unverified":
         return True, ""
+    # Why the policy is stricter than a variable reads, when it is: carried into every refusal so
+    # a hold the operator did not expect explains itself.
+    note = _methodology_update_policy_resolution()[1]
+    policy_note = f" ({note})" if note else ""
     # Trust is decided against the CANONICAL checkout: the candidate commit was fetched into it,
     # and a snapshot exec root holds no objects to resolve a pin or verify a signature against.
     canonical = canonical_methodology_repo()
@@ -8683,24 +8968,35 @@ def verify_upstream_trust(new_head: str) -> tuple[bool, str]:
         if not pins:
             return False, (
                 "update policy 'pinned' but no pins configured; set "
-                f"{METHODOLOGY_UPDATE_PINS_ENV} or {METHODOLOGY_UPDATE_PINS_FILE}"
+                f"{METHODOLOGY_UPDATE_PINS_ENV} or {METHODOLOGY_UPDATE_PINS_FILE}{policy_note}"
             )
         if new_head in pins:
             return True, ""
         for pin in pins:
             if run_git(canonical, ["rev-parse", "--verify", f"{pin}^{{commit}}"]) == new_head:
                 return True, ""
-        return False, f"new upstream commit {new_head[:12]} is not in the pinned allowlist"
+        return False, (
+            f"new upstream commit {new_head[:12]} is not in the pinned allowlist{policy_note}"
+        )
     if policy == "signed":
-        code, _out, _err = run_command(["git", "-C", str(canonical), "verify-commit", "--raw", new_head])
+        code, _out, info = run_command(["git", "-C", str(canonical), "verify-commit", "--raw", new_head])
         if code != 0:
-            return False, f"new upstream commit {new_head[:12]} is not validly signed (git verify-commit failed)"
+            return False, (
+                f"new upstream commit {new_head[:12]} is not validly signed "
+                f"(git verify-commit failed){policy_note}"
+            )
         raw_signers = util_module().resolve_env(METHODOLOGY_UPDATE_SIGNERS_ENV)
         signers = [s for s in re.split(r"[,\s]+", raw_signers) if s]
         if signers:
-            _code2, _out2, info = run_command(["git", "-C", str(canonical), "verify-commit", "--raw", new_head])
-            if not any(signer in (info or "") for signer in signers):
-                return False, f"new upstream commit {new_head[:12]} signer not in allowlist {signers}"
+            # Compared against the verified key fingerprints only. The raw output also carries the
+            # signer's user ID, which whoever made the key chose, so a substring match over all of
+            # it let any key in the keyring whose name contained an allowed entry pass.
+            verified = _verified_signing_fingerprints(info or "")
+            if not verified & {_normalise_signer(s) for s in signers}:
+                return False, (
+                    f"new upstream commit {new_head[:12]} signer not in allowlist {signers} "
+                    "(the allowlist matches full key fingerprints only)"
+                )
         return True, ""
     return True, (
         f"WARNING: re-executing updated methodology at {new_head[:12]} WITHOUT upstream trust "
@@ -9135,7 +9431,7 @@ def repair_methodology_release_main_checkout(channel: str = "stable") -> tuple[b
     if dirty == "unavailable":
         return False, f"cannot repair methodology {release_branch} because git status is unavailable"
     if dirty:
-        rescued, detail, _rescue_branch = rescue_methodology_local_changes(upstream)
+        rescued, detail, _rescue_branch = rescue_methodology_local_changes(upstream, channel=channel)
         return rescued, detail
     branch_name = run_git(canonical, ["branch", "--show-current"])
     if branch_name not in (release_branch, "unavailable"):
@@ -9181,9 +9477,11 @@ def repair_methodology_release_main_checkout(channel: str = "stable") -> tuple[b
     return True, detail
 
 
-def rescue_methodology_local_changes(upstream: tuple[str, str, str] | None = None) -> tuple[bool, str, str]:
+def rescue_methodology_local_changes(
+    upstream: tuple[str, str, str] | None = None, channel: str = "stable"
+) -> tuple[bool, str, str]:
     canonical = canonical_methodology_repo()
-    upstream = upstream or methodology_upstream()
+    upstream = upstream or methodology_release_upstream(channel)
     if upstream is None:
         return False, "cannot auto-rescue local changes because no supported upstream is configured", ""
     remote, branch, upstream_ref = upstream
@@ -9239,7 +9537,11 @@ def rescue_methodology_local_changes(upstream: tuple[str, str, str] | None = Non
     untracked_dir, untracked_error = move_untracked_methodology_files(rescue_branch)
     if untracked_error:
         return _failed(f"auto-rescue failed while preserving untracked files: {untracked_error}")
-    switched, switch_detail = switch_release_main(upstream_ref, "local-changes", preserve_existing_main=original_branch != "main")
+    release_branch = framework_channel_branch(channel)
+    switched, switch_detail = switch_release_branch(
+        upstream_ref, release_branch, "local-changes",
+        preserve_existing_main=original_branch != release_branch,
+    )
     if not switched:
         return _failed(switch_detail)
     new_head = run_git(canonical, ["rev-parse", "HEAD"])
@@ -9247,7 +9549,7 @@ def rescue_methodology_local_changes(upstream: tuple[str, str, str] | None = Non
     if old_head != "unavailable" and new_head != "unavailable":
         detail = f"rescued local changes to {rescue_branch}{untracked_detail}{switch_detail}; updated {old_head[:12]} -> {new_head[:12]}"
     else:
-        detail = f"rescued local changes to {rescue_branch}{untracked_detail}{switch_detail}; reset main to {upstream_ref}"
+        detail = f"rescued local changes to {rescue_branch}{untracked_detail}{switch_detail}; reset {release_branch} to {upstream_ref}"
     append_methodology_write_journal(
         "rescue-methodology-local-changes", old_head, new_head, "ok", detail=detail
     )
@@ -9271,7 +9573,7 @@ def rescue_methodology_non_main_checkout(branch_display: str, channel: str = "st
     if dirty == "unavailable":
         return False, "cannot auto-rescue non-main methodology checkout because status is unavailable", ""
     if dirty:
-        rescued, detail, rescue_branch = rescue_methodology_local_changes(upstream)
+        rescued, detail, rescue_branch = rescue_methodology_local_changes(upstream, channel=channel)
         if not rescued:
             return False, detail, rescue_branch
         return True, f"non-main checkout {branch_display}; {detail}", rescue_branch
@@ -9594,12 +9896,35 @@ def materialize_methodology_snapshot(
     return dest, f"materialized {full_sha[:12]}"
 
 
+# What separates a release from a stray tree: every release ever cut carries the methodology
+# folder's canonical rules (present since the first commit, on `main` and `experimental` alike).
+# Deliberately NOT design-standards.md: that file first shipped on 2026-10-20, so the stable
+# channel's older releases lack it, and a switch to stable or a rollback must still run them.
+SNAPSHOT_REQUIRED_RULES = "methodology/canonical-rules.md"
+
+
 def swap_methodology_snapshot_current(snapshot_dir: Path) -> tuple[bool, str]:
     """Point <store>/current at a snapshot atomically (symlink + os.replace).
 
     os.replace on a symlink swaps the LINK, never its target, so no lane ever observes a missing
     or half-written `current`: it sees the old snapshot, then the new one.
+
+    A tree that is not a release -- one with no `methodology/canonical-rules.md`, like the fixture
+    trees a test run once published into a real store (issue #755, change 3) -- is refused and
+    `current` stays where it was: every session on the machine executes `current`, and such a
+    tree cannot serve `tautline standards` or anything else the methodology folder carries.
     """
+    rules = snapshot_dir / SNAPSHOT_REQUIRED_RULES
+    try:
+        is_release = rules.is_file()
+    except OSError:  # an unreadable methodology/ is not a release we can run either
+        is_release = False
+    if not is_release:
+        return False, (
+            f"refusing to point current at snapshot {snapshot_dir.name}: it has no "
+            f"{SNAPSHOT_REQUIRED_RULES}, so it is not a release "
+            "(`tautline standards` could not run from it); current is unchanged"
+        )
     store = snapshot_dir.parent
     tmp_link = store / f".current-tmp-{os.getpid()}"
     try:
@@ -9925,7 +10250,9 @@ def methodology_sync_freshness_seconds() -> int:
     return max(minutes, 0) * 60
 
 
-def write_methodology_sync_stamp(head: str, snapshot: str, status: str) -> None:
+def write_methodology_sync_stamp(
+    head: str, snapshot: str, status: str, channel: str = "stable"
+) -> None:
     """Record that the methodology is synced as of NOW, to this head and this snapshot.
 
     Best-effort by construction: the stamp is an optimization, never a correctness input. A lane
@@ -9939,6 +10266,7 @@ def write_methodology_sync_stamp(head: str, snapshot: str, status: str) -> None:
             json.dumps(
                 {
                     "schema": METHODOLOGY_SYNC_STAMP_SCHEMA,
+                    "channel": channel,
                     "syncedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "head": head,
                     "snapshot": snapshot,
@@ -9971,7 +10299,7 @@ def read_methodology_sync_stamp() -> tuple[dict, float] | None:
     return data, max(age, 0.0)
 
 
-def launcher_gate_skip_reason() -> str | None:
+def launcher_gate_skip_reason(channel: str = "stable") -> str | None:
     """Why this gated sync may trust a sibling lane's recent sync, or None to do the work.
 
     Every condition below is a bug that was worth a test:
@@ -10004,6 +10332,8 @@ def launcher_gate_skip_reason() -> str | None:
     if stamp is None:
         return None
     data, age = stamp
+    if data.get("channel", "stable") != channel:
+        return None
     if age >= window or str(data.get("status", "")) == "failed":
         return None
     if methodology_snapshot_store_enabled():
@@ -10172,7 +10502,7 @@ def _reexec_updated_methodology(old_head: str, new_head: str, detail: str, chann
         # `current` resolves to now: the one just swapped in on the happy path, the unchanged
         # previous one when the store could not publish (a truthful stamp the next lane can match).
         current = methodology_snapshot_current_dir()
-        write_methodology_sync_stamp(new_head, current.name if current else "", "ok")
+        write_methodology_sync_stamp(new_head, current.name if current else "", "ok", channel=channel)
     # The exec target is the bin/tautline SHIM beside the chosen root (own_root == REPO_ROOT on the
     # unchanged path, else the adopted snapshot / canonical checkout). Post package-split the engine
     # lives in the package, so re-exec must always go through the shim, never this module.
@@ -10180,10 +10510,26 @@ def _reexec_updated_methodology(old_head: str, new_head: str, detail: str, chann
     print(f"methodology_update: updated - {detail}; re-running current command", flush=True)
     env = os.environ.copy()
     env[METHODOLOGY_REEXEC_TOKEN_ENV] = create_methodology_reexec_token(new_head)
+    argv = sys.argv[1:]
+    if argv and argv[0] == "sync-methodology":
+        # Stable may predate --channel. Carry the choice in the environment so that
+        # handing off to its older parser succeeds; the token prevents a second update.
+        env["TAUTLINE_METHODOLOGY_CHANNEL"] = channel
+        env["MINERVIT_METHODOLOGY_CHANNEL"] = channel
+        forwarded = []
+        skip_value = False
+        for arg in argv:
+            if skip_value:
+                skip_value = False
+            elif arg == "--channel":
+                skip_value = True
+            elif not arg.startswith("--channel="):
+                forwarded.append(arg)
+        argv = forwarded
     if exec_root != own_root:
         env[METHODOLOGY_EXEC_ROOT_ENV] = str(exec_root)
     try:
-        os.execve(sys.executable, [sys.executable, str(exec_cli), *sys.argv[1:]], env)
+        os.execve(sys.executable, [sys.executable, str(exec_cli), *argv], env)
     except OSError as exc:
         return f"{detail}; could not re-run after update: {exc}"
     raise AssertionError("unreachable after execve")  # pragma: no cover
@@ -10300,6 +10646,20 @@ def update_methodology_repo(
             else:
                 rescued, detail, _rescue_branch = rescue_methodology_non_main_checkout(branch_display, channel)
             if not rescued:
+                # A channel switch can be trust-held just like a same-channel update.
+                # Only classify it as held if rescue left the trusted checkout untouched.
+                upstream = methodology_release_upstream(channel)
+                candidate = run_git(canonical, ["rev-parse", upstream[2]]) if upstream else "unavailable"
+                if candidate != "unavailable" and run_git(canonical, ["rev-parse", "HEAD"]) == pre_rescue_head:
+                    candidate_allowed, _candidate_message = verify_upstream_trust(candidate)
+                    retained_allowed, _retained_message = verify_upstream_trust(pre_rescue_head)
+                    if not candidate_allowed and retained_allowed:
+                        refusal = gate_methodology_upstream_advance(candidate)
+                        return "held", (
+                            "channel switch held by the trust policy; continuing on the "
+                            f"trusted retained checkout {pre_rescue_head[:12]}. "
+                            + _resolve_held_refusal(refusal or detail, canonical, candidate, channel)
+                        )
                 return "failed", detail
             # The rescue reset HEAD to freshly-fetched upstream; verify trust BEFORE re-exec'ing it,
             # exactly as the pull/repair paths below do. Without this the default auto-rescue path is
@@ -10333,7 +10693,7 @@ def update_methodology_repo(
         remote_status = ""
         if auto_rescue_local_changes:
             if auto_rescue_stale_only:
-                remote_status = remote_methodology_status(False)
+                remote_status = remote_methodology_status(False, channel=channel)
                 if remote_status == "up to date":
                     return "skipped", "methodology checkout has local changes but remote is up to date"
                 if not remote_status.startswith("remote differs "):
@@ -10345,7 +10705,7 @@ def update_methodology_repo(
                     )
             # Pre-rescue canonical head, captured before the rescue branch/reset moves it.
             pre_rescue_head = run_git(canonical, ["rev-parse", "HEAD"])
-            rescued, detail, _rescue_branch = rescue_methodology_local_changes(methodology_release_upstream(channel))
+            rescued, detail, _rescue_branch = rescue_methodology_local_changes(methodology_release_upstream(channel), channel=channel)
             if not rescued:
                 return "failed", detail
             # The rescue reset HEAD to freshly-fetched upstream; verify trust BEFORE re-exec'ing it,
@@ -10359,7 +10719,7 @@ def update_methodology_repo(
                 return "failed", f"{detail}; refusing to re-exec rescued methodology {rescued_head[:12]}: {trust_msg}"
             return "failed", _reexec_updated_methodology(pre_rescue_head, rescued_head, detail, channel)
         if not remote_status:
-            remote_status = remote_methodology_status(False)
+            remote_status = remote_methodology_status(False, channel=channel)
         if remote_status == "up to date":
             return "skipped", "methodology checkout has local changes but remote is up to date"
         return (
@@ -10412,10 +10772,7 @@ def update_methodology_repo(
                         )
                 code, stdout, stderr = run_command(["git", "-C", str(canonical), "merge", "--ff-only", upstream_sha])
     else:
-        # No resolvable release upstream (e.g. no origin remote): fall back to the tracking-
-        # configured pull. The post-advance re-exec gate below still refuses to re-exec an
-        # unverified HEAD.
-        code, stdout, stderr = run_command(["git", "-C", str(canonical), "pull", "--ff-only"])
+        return "failed", f"no upstream configured for {channel} channel ({release_branch})"
     if code != 0:
         if auto_rescue_local_changes:
             repaired, detail = repair_methodology_release_main_checkout(channel)
@@ -10449,7 +10806,12 @@ def update_methodology_repo(
 def write_claude_autocompact_settings(settings_path: Path) -> tuple[Path, bool]:
     settings_path = settings_path.expanduser()
     settings = load_claude_settings(settings_path)
-    settings.setdefault("env", {})
+    if not isinstance(settings, dict):
+        raise ValueError(f"{settings_path} is not a JSON object; fix or remove it and re-run")
+    if settings.get("env") is None:
+        settings["env"] = {}
+    if not isinstance(settings["env"], dict):
+        raise ValueError(f'"env" in {settings_path} is not a JSON object; fix it and re-run')
     changed = False
     for key, value in CLAUDE_AUTOCOMPACT_ENV_KEYS.items():
         if settings["env"].get(key) != value:
@@ -10460,7 +10822,7 @@ def write_claude_autocompact_settings(settings_path: Path) -> tuple[Path, bool]:
     return settings_path, not changed
 
 
-def remote_methodology_status(no_remote: bool) -> str:
+def remote_methodology_status(no_remote: bool, channel: str | None = None) -> str:
     # "Is the checkout sync manages behind its remote?" -- a question about the CANONICAL repo.
     # Asked of a snapshot it would answer "not a Git checkout" forever, and the stale-only
     # auto-rescue gate keys on this string.
@@ -10475,12 +10837,15 @@ def remote_methodology_status(no_remote: bool) -> str:
         return "skipped - installed package runtime; no methodology checkout to probe"
     canonical = canonical_methodology_repo()
     local = run_git(canonical, ["rev-parse", "HEAD"])
-    upstream = run_git(canonical, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    selected = methodology_release_upstream(channel) if channel else None
+    upstream = selected[2] if selected else run_git(canonical, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if channel and selected is None:
+        return f"unavailable: no upstream configured for {channel}"
     if local == "unavailable":
         return "unavailable: not a Git checkout"
     if upstream == "unavailable":
         return "unavailable: no upstream configured"
-    cached = run_git(canonical, ["rev-parse", "@{u}"])
+    cached = run_git(canonical, ["rev-parse", upstream])
     if no_remote:
         return "matches cached upstream" if cached == local else f"differs from cached upstream {cached[:12]}"
     if "/" not in upstream:
@@ -11488,13 +11853,11 @@ def launcher_regeneration_command(path: Path, install: dict | None) -> str:
 
 
 def launcher_divergence_lines(diverged: list[tuple[Path, str]]) -> list[str]:
-    """The loud diverged-launcher notice, with the exact regeneration command per launcher.
+    """The loud diverged-launcher notice, naming each launcher and the remedy.
 
-    Per-launcher, not the bare cutover command: the operator's launchers are named whatever they
-    chose and were installed with whatever options they chose, and a remediation line that
-    regenerates the wrong launcher -- or the wrong KIND of launcher -- is worse than none (Codex
-    R1 P2; see launcher_regeneration_command). The `launcher_divergence:` lines stay unprefixed
-    and greppable like every other machine-readable report line.
+    It used to print a per-launcher `install-claude-launcher` regeneration command; that verb was
+    removed, so following it failed with "invalid choice". The `launcher_divergence:` lines stay
+    unprefixed and greppable like every other machine-readable report line.
     """
     if not diverged:
         return []
@@ -11510,13 +11873,9 @@ def launcher_divergence_lines(diverged: list[tuple[Path, str]]) -> list[str]:
     for path, reason in diverged:
         lines.append(f"launcher_divergence: {path} {reason}")
     lines.append("!!")
-    lines.append("!! Regenerate each one (customizations belong in a wrapper, not in the file):")
-    recorded = {
-        entry["path"]: entry.get("install")
-        for entry in (read_installed_launcher_entries() or [])
-    }
-    for path, _reason in diverged:
-        lines.append(f"!!   {launcher_regeneration_command(path, recorded.get(str(path)))}")
+    # The generator that could regenerate these is gone (2026-08-28), so the remedy is the same
+    # one the cutover warning gives; customizations belong in a wrapper, not in the file.
+    lines.append(f"!! For each one: {LAUNCHER_CUTOVER_REMEDY}")
     lines.append(bar)
     return lines
 
@@ -11531,14 +11890,14 @@ def launcher_template_status_line() -> str | None:
         return None
     recorded = read_installed_launchers()
     if recorded is None:
-        return (
-            f"launcher_template: unknown - rerun {CLI_NAME} install-claude-launcher "
-            "to record and upgrade launchers"
-        )
+        # Nothing writes the record since the launcher generator was removed, so "no record" is
+        # every new install's permanent state. It used to print a rerun of that removed verb on
+        # every sync; the USER_BIN_DIR scan still reports a pre-cutover launcher it can see.
+        return None
     for path in recorded:
         text = _launcher_text(path)
         if text is not None and LAUNCHER_TEMPLATE_MARKER not in text:
-            return f"launcher_template: stale - rerun {CLI_NAME} install-claude-launcher"
+            return f"launcher_template: stale {path} - {LAUNCHER_CUTOVER_REMEDY}"
     return None
 
 
@@ -11577,6 +11936,11 @@ def warn_unpinned_launcher_window(*bin_dirs: Path) -> list[Path]:
 def install_cli(args: argparse.Namespace) -> int:
     bin_dir = args.bin_dir.expanduser().resolve()
     config_env = args.config_env.expanduser().resolve()
+    saved_channel = (
+        user_config_env_value("TAUTLINE_METHODOLOGY_CHANNEL", config_env)
+        or user_config_env_value("MINERVIT_METHODOLOGY_CHANNEL", config_env)
+    )
+    channel = methodology_update_channel(getattr(args, "channel", None) or saved_channel or None)
     shim = bin_dir / CLI_NAME
     legacy_shim = bin_dir / LEGACY_CLI_NAME
     # EVERY piece of state install-cli writes describes the CANONICAL checkout, never REPO_ROOT.
@@ -11588,7 +11952,7 @@ def install_cli(args: argparse.Namespace) -> int:
     canonical_head = run_git(canonical, ["rev-parse", "HEAD"])
     # sec-trust-exec-1: a fresh install pins the auto-update trust policy to the commit it installed
     # from, so the default new-install experience fails closed on an unexpected upstream instead of
-    # re-exec'ing it. `update-repin` advances the pin after the operator reviews upstream.
+    # re-exec'ing it. The operator advances it by adding a reviewed commit to the pins file.
     update_policy = getattr(args, "update_policy", "pinned") or "pinned"
     install_head = canonical_head if update_policy == "pinned" else ""
     if getattr(args, "dry_run", False):
@@ -11597,6 +11961,7 @@ def install_cli(args: argparse.Namespace) -> int:
         print(f"  mkdir -p {bin_dir}")
         print(f"  mkdir -p {config_env.parent} (chmod 0700)")
         print(f"  write {config_env} (chmod 0600) setting MINERVIT_METHODOLOGY_REPO={canonical}")
+        print(f"  set TAUTLINE_METHODOLOGY_CHANNEL={channel} (both alias spellings)")
         print(f"  set {METHODOLOGY_CANONICAL_REPO_ENV}={canonical} (both alias spellings)")
         print(f"  set {METHODOLOGY_SNAPSHOT_STORE_ENV}={store_root} (both alias spellings)")
         if config_env == USER_CONFIG_ENV.expanduser().resolve(strict=False):
@@ -11663,13 +12028,15 @@ def install_cli(args: argparse.Namespace) -> int:
         LEGACY_USER_CONFIG_ENV if LEGACY_USER_CONFIG_ENV.is_file() else config_env
     )
 
-    # Pin behavior unchanged from 0.9.1: install pins at the installing HEAD; run update-repin
-    # AFTER install-cli to widen trust (the machine-conversion runbook order). Pin-set
+    # Pin behavior unchanged from 0.9.1: install pins at the installing HEAD; add reviewed commits
+    # to the pins file AFTER install-cli to widen trust (the file survives a reinstall). Pin-set
     # preservation ships separately as its own focused security change.
     pins_value = install_head
 
     env_lines = [
         "# Generated by tautline install-cli.",
+        f"export TAUTLINE_METHODOLOGY_CHANNEL={channel}",
+        f"export MINERVIT_METHODOLOGY_CHANNEL={channel}",
         f"export TAUTLINE_METHODOLOGY_REPO={shlex.quote(str(canonical))}",
         f"export MINERVIT_METHODOLOGY_REPO={shlex.quote(str(canonical))}",
         # The snapshot-store cutover, in both alias spellings so resolve_env's TAUTLINE_-first
@@ -11768,6 +12135,7 @@ def install_cli(args: argparse.Namespace) -> int:
             "fi",
             f"CONFIG_ENV={shlex.quote(str(config_env))}",
             'MINERVIT_METHODOLOGY_REPO_PRESET="${TAUTLINE_METHODOLOGY_REPO:-${MINERVIT_METHODOLOGY_REPO:-}}"',
+            'LIVE_METHODOLOGY_CHANNEL="${TAUTLINE_METHODOLOGY_CHANNEL:-${MINERVIT_METHODOLOGY_CHANNEL:-}}"',
             'MINERVIT_METHODOLOGY_REPO_ENV=""',
             # (ii) Capture the LIVE store setting BEFORE sourcing: afterwards the shell cannot
             # tell an operator override from a file-sourced value, and sec-trust-exec-3 requires
@@ -11789,6 +12157,10 @@ def install_cli(args: argparse.Namespace) -> int:
             '  . "$HOME/.config/minervit/methodology.env"',
             "  set -eu",
             '  MINERVIT_METHODOLOGY_REPO_ENV="${MINERVIT_METHODOLOGY_REPO:-}"',
+            "fi",
+            'if [ -n "$LIVE_METHODOLOGY_CHANNEL" ]; then',
+            '  export TAUTLINE_METHODOLOGY_CHANNEL="$LIVE_METHODOLOGY_CHANNEL"',
+            '  export MINERVIT_METHODOLOGY_CHANNEL="$LIVE_METHODOLOGY_CHANNEL"',
             "fi",
             "resolve_minervit_methodology_repo() {",
             "  # sec-trust-exec-3: prefer operator-controlled sources (live env preset, then the",
@@ -11863,7 +12235,7 @@ def install_cli(args: argparse.Namespace) -> int:
     # runs. Best-effort by construction: a store we cannot build degrades to "the shim warns and
     # executes the canonical checkout", which is exactly the pre-cutover behavior, so a broken
     # store must never fail the install that would let sync-methodology rebuild it.
-    snapshot_dir, snapshot_detail = materialize_methodology_snapshot(canonical, "HEAD", "stable")
+    snapshot_dir, snapshot_detail = materialize_methodology_snapshot(canonical, "HEAD", channel)
     if snapshot_dir is None:
         print(f"methodology_snapshot: unavailable - {snapshot_detail}", file=sys.stderr)
     else:
@@ -11871,30 +12243,52 @@ def install_cli(args: argparse.Namespace) -> int:
         if not swapped:
             print(f"methodology_snapshot: unavailable - {swap_detail}", file=sys.stderr)
             snapshot_dir = None
-    settings_path, settings_ok = write_claude_autocompact_settings(
-        Path.home() / ".claude" / "settings.json"
-    )
+    # The shims, env file and snapshot are already written, so an unreadable or oddly shaped
+    # settings file must not end the install in a traceback before the guards and the summary.
+    settings_path = Path.home() / ".claude" / "settings.json"
+    settings_status = ""
+    try:
+        settings_path, settings_ok = write_claude_autocompact_settings(settings_path)
+        settings_status = "already ok" if settings_ok else "installed"
+    except (OSError, ValueError) as exc:
+        settings_status = f"skipped - {exc}"
+        print(f"claude_autocompact_settings: {settings_status}", file=sys.stderr)
     release_guard = install_methodology_release_guards()
 
     print(f"installed_cli: {shim}")
     print(f"installed_cli_legacy_alias: {legacy_shim}")
     print(f"methodology_env: {config_env}")
+    print(f"methodology_channel: {channel} ({framework_channel_branch(channel)})")
     print(f"methodology_repo: {canonical}")
     print(f"methodology_snapshot_store: {store_root}")
     if snapshot_dir is None:
-        print(
-            "methodology_snapshot: unavailable - shims will execute the canonical checkout "
-            "until `tautline sync-methodology` rebuilds the store"
-        )
+        # A refused or failed swap leaves the PREVIOUS `current` in place, and that is what the
+        # shims keep executing: say where it points, not that the canonical checkout runs.
+        kept = methodology_snapshot_current_dir()
+        if kept is not None:
+            print(
+                f"methodology_snapshot: unavailable - current is unchanged and still points at "
+                f"{kept.name}; shims keep executing it until `tautline sync-methodology` "
+                "publishes a runnable snapshot"
+            )
+            print(f"methodology_snapshot_current: {store_root / 'current'} -> {kept.name}")
+        else:
+            print(
+                "methodology_snapshot: unavailable - shims will execute the canonical checkout "
+                "until `tautline sync-methodology` rebuilds the store"
+            )
     else:
         print(f"methodology_snapshot: {snapshot_detail}")
         print(f"methodology_snapshot_current: {store_root / 'current'} -> {snapshot_dir.name}")
     if update_policy == "pinned":
-        print(f"update_policy: pinned at {install_head[:12]} (advance by setting `_framework.version` after reviewing upstream)")
+        print(
+            f"update_policy: pinned at {install_head[:12]} (advance by adding a reviewed commit "
+            f"to {METHODOLOGY_UPDATE_PINS_FILE})"
+        )
     else:
         print(f"update_policy: {update_policy}")
     print(f"methodology_release_guard: {release_guard}")
-    print(f"claude_autocompact_settings: {'already ok' if settings_ok else 'installed'} {settings_path}")
+    print(f"claude_autocompact_settings: {settings_status} {settings_path}")
     print(f"shell_setup: source {config_env}")
     # LAST, and on both streams: this install just opened the unpinned-launcher window, and an
     # operator who stops reading here starts version-hopping sessions without ever being told.
@@ -12003,20 +12397,23 @@ def sync_methodology(args: argparse.Namespace) -> int:
         return _sync_methodology_body(args)[0]
     lane = Path(getattr(args, "target", None) or ".").expanduser().resolve(strict=False)
     with launcher_sync_gate():
+        framework_pin, _source = sync_framework_pin(args)
+        channel = framework_pin["channel"]
         # The freshness skip exists to avoid the expensive network sync; the ARMED body is offline
         # and cheap, and taking the skip would bypass heal -- a commit landed inside the freshness
         # window would miss the next launch (MS-R1-P1-1). So an armed launch always runs the full
         # standdown body. The stamp is still WRITTEN below when armed, so `maintainer-mode off`
         # leaves stock skip behavior exactly as a stock sync would have left it.
-        skip = None if maintainer_mode_armed() else launcher_gate_skip_reason()
+        skip = None if maintainer_mode_armed() else launcher_gate_skip_reason(channel)
         if skip is not None:
+            print(f"methodology_channel: {channel} ({framework_channel_branch(channel)})")
             print(f"methodology_update: skipped - {skip}")
             print(f"plugin_version: {plugin_version()}")
             print(f"methodology_commit: {running_methodology_commit(short=True)}")
             print(methodology_canonical_commit_line())
             print(methodology_exec_root_line())
             if not args.no_remote:
-                print(f"remote_status: {remote_methodology_status(False)}")
+                print(f"remote_status: {remote_methodology_status(False, channel=channel)}")
             # Still a live lane start: the pin is a heartbeat, and skipping the sync must not let
             # prune collect the snapshot this session is about to execute.
             refresh_methodology_snapshot_pin(lane)
@@ -12036,6 +12433,7 @@ def sync_methodology(args: argparse.Namespace) -> int:
                 run_git(canonical_methodology_repo(), ["rev-parse", "HEAD"]),
                 current.name if current else "",
                 status,
+                channel=channel,
             )
         refresh_methodology_snapshot_pin(lane)
         return code
@@ -12047,10 +12445,11 @@ def _sync_methodology_body(args: argparse.Namespace) -> tuple[int, str | None]:
     The status is None when the framework pin declined the update before the methodology repo was
     touched at all -- the caller must not stamp that as a sync.
     """
-    framework_pin = normalize_framework_pin(None)
+    framework_pin, framework_pin_source = sync_framework_pin(args)
+    channel = framework_pin["channel"]
+    print(f"methodology_channel: {channel} ({framework_channel_branch(channel)})")
     if getattr(args, "target", None) is not None:
-        data, _project_path, target = lane_project(args)
-        framework_pin, framework_pin_source = effective_framework_pin(data, target)
+        data, _project_path, target = args._sync_project_context
         framework_decision = framework_update_decision(
             framework_pin,
             data,
@@ -12081,7 +12480,7 @@ def _sync_methodology_body(args: argparse.Namespace) -> tuple[int, str | None]:
                 else:
                     remote_line = framework_remote_status_from_probe(framework_probe)
                     if remote_line is None:
-                        remote_line = remote_methodology_status(False)
+                        remote_line = remote_methodology_status(False, channel=framework_pin["channel"])
                     print(f"remote_status: {remote_line}")
             for offer_line in framework_update_offer_lines(
                 framework_decision, framework_probe, framework_pin
@@ -12102,7 +12501,7 @@ def _sync_methodology_body(args: argparse.Namespace) -> tuple[int, str | None]:
     )
     print(f"methodology_update: {status} - {detail}")
     if status == "held":
-        # The hold detail printed above carries the ACTIVE policy's remedy (pinned -> update-repin,
+        # The hold detail printed above carries the ACTIVE policy's remedy (pinned -> pins file,
         # signed -> signature repair); do not restate a policy-specific command here (Codex R2 P2).
         print(
             "methodology_update_held: launch continues on the trusted retained checkout; "
@@ -12129,7 +12528,7 @@ def _sync_methodology_body(args: argparse.Namespace) -> tuple[int, str | None]:
             # treatment -- it is unreachable when armed (sync_methodology's MS-R1-P1-1 guard).
             print("remote_status: skipped - maintainer mode")
         else:
-            print(f"remote_status: {remote_methodology_status(False)}")
+            print(f"remote_status: {remote_methodology_status(False, channel=framework_pin['channel'])}")
     return (0 if status != "failed" else 1), status
 
 
@@ -12742,6 +13141,13 @@ def _ledger_targets_data(targets: list[Path]) -> tuple[list[tuple[dict, Path]], 
     pairs: list[tuple[dict, Path]] = []
     errors: list[str] = []
     for target in targets:
+        if not adapter_marker_path(target).exists():
+            # The long legacy no-adapter text was cut off at 300 characters here.
+            errors.append(
+                f"{target}: no {LANE_ADAPTER_FILE} here; run this from the repository root, "
+                f"pass --target <repo>, or set the repository up with: {CLI_NAME} init"
+            )
+            continue
         try:
             data = ledger_target_data(target)
         except SystemExit as exc:
@@ -12751,8 +13157,42 @@ def _ledger_targets_data(targets: list[Path]) -> tuple[list[tuple[dict, Path]], 
     return pairs, errors
 
 
+def _ledger_requested_targets(args: argparse.Namespace) -> list[Path]:
+    """The --target paths as given or, with none, the repository the current directory is in.
+
+    Walking up only for the default matches lane-status: run from a subdirectory, the reader used
+    to look for the adapter in that subdirectory alone and report an empty ledger."""
+    if args.target:
+        return [Path(t).resolve() for t in args.target]
+    cwd = Path(".").resolve()
+    return [_find_adapter_root_in_checkout(cwd) or cwd]
+
+
+def _find_adapter_root_in_checkout(cwd: Path) -> Path | None:
+    """Walk up for the adapter marker, but stop after the first level that holds a `.git` entry.
+
+    A separate checkout that has no Tautline setup but sits below a managed project must not
+    borrow that project: an answer written from there would land in the wrong lane. With no `.git`
+    anywhere on the way up, the walk is the same as find_adapter_root. `--target` names any other
+    project."""
+    for candidate in [cwd, *cwd.parents]:
+        if (candidate / LANE_ADAPTER_FILE).exists() or (candidate / LEGACY_LANE_ADAPTER_FILE).exists():
+            return find_adapter_root(candidate)
+        if (candidate / ".git").exists():
+            return None
+    return None
+
+
+def _ledger_all_targets_failed(target_errors: list[str], verb: str) -> int:
+    """Nothing could be read: say so and fail, rather than report an empty ledger."""
+    for error in target_errors:
+        print(f"target_error: {error}", file=sys.stderr)
+    print(f"{verb}: no target could be loaded, so nothing was read", file=sys.stderr)
+    return 1
+
+
 def decisions_report(args: argparse.Namespace) -> int:
-    targets = [Path(t).resolve() for t in (args.target or [Path(".")])]
+    targets = _ledger_requested_targets(args)
     since_dt = parse_report_since(args.since) if args.since else None
     until_dt = parse_report_until(args.until) if args.until else None
     pairs, target_errors = _ledger_targets_data(targets)
@@ -12809,7 +13249,9 @@ def decisions_report(args: argparse.Namespace) -> int:
         for warning in warnings:
             print(warning, file=sys.stderr)
         print(json.dumps(envelope, indent=2))
-        return 0
+        return 1 if target_errors and not pairs else 0
+    if target_errors and not pairs:
+        return _ledger_all_targets_failed(target_errors, "decisions")
     print(f"decisions: {len(decisions)} total, {hard} hard-to-reverse (retained rotations only)")
     for line in _decisions_table(filtered):
         print(line)
@@ -12903,7 +13345,7 @@ def inbox(args: argparse.Namespace) -> int:
     if getattr(args, "text", None) is not None and not getattr(args, "answer", None):
         print("inbox_error: --text requires --answer <id>", file=sys.stderr)
         return 1
-    targets = [Path(t).resolve() for t in (args.target or [Path(".")])]
+    targets = _ledger_requested_targets(args)
     pairs, target_errors = _ledger_targets_data(targets)
     if any(getattr(args, field, None) for field in ("answer", "answers", "ack")):
         if target_errors:
@@ -12942,7 +13384,9 @@ def inbox(args: argparse.Namespace) -> int:
         for warning in warnings:
             print(warning, file=sys.stderr)
         print(json.dumps(envelope, indent=2))
-        return 0
+        return 1 if target_errors and not pairs else 0
+    if target_errors and not pairs:
+        return _ledger_all_targets_failed(target_errors, "inbox")
     print(f"inbox: {len(items)} pending decision(s) awaiting an answer")
     for line in _inbox_table(pending):
         print(line)
@@ -13642,16 +14086,43 @@ def dispatch_command(args: argparse.Namespace) -> int:
     return args.func(args)
 
 
+def design_standards(args: argparse.Namespace) -> int:
+    """`standards`: print the design standards shipped with this CLI. `--target` is accepted for
+    symmetry with other verbs but unused -- the text is the framework's, not the project's. The
+    public release carries no standards file, which is a state to report, not an error; a file
+    that exists but cannot be read is a broken install."""
+    try:
+        text = DESIGN_STANDARDS_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        print("standards: this installation of Tautline ships no design standards.")
+        return 0
+    except OSError as exc:
+        raise SystemExit(
+            f"standards: cannot read {DESIGN_STANDARDS_PATH} ({exc.strerror or exc}); "
+            "update or reinstall the Tautline CLI to restore it"
+        ) from None
+    print(text, end="")
+    return 0
+
+
 def _register_misc_1(sub) -> None:
     version_p = sub.add_parser("version", help="Print plugin version, methodology repo commit, and local-vs-remote sync status.")
     version_p.add_argument("--no-remote", action="store_true")
     version_p.set_defaults(func=version)
+
+    standards_p = sub.add_parser(
+        "standards",
+        help="Print the design standards build agents must meet, and the RCA steps for a design-standards-ignored item.",
+    )
+    standards_p.add_argument("--target", type=Path, default=Path("."), help="Accepted for symmetry; the output does not depend on the project.")
+    standards_p.set_defaults(func=design_standards)
 
 
 def _register_install_1(sub) -> None:
     install_p = sub.add_parser("install-cli", help="Install the CLI shim + methodology.env; mutates ~/.local/bin and ~/.config/minervit.")
     install_p.add_argument("--bin-dir", type=Path, default=USER_BIN_DIR)
     install_p.add_argument("--config-env", type=Path, default=USER_CONFIG_ENV)
+    install_p.add_argument("--channel", choices=sorted(CLIENT_FRAMEWORK_CHANNELS), help="Persist the automatic update channel (stable tracks main; experimental tracks experimental). Default: keep configured channel, otherwise stable.")
     install_p.add_argument("--dry-run", action="store_true", help="Print planned actions without changing anything.")
     install_p.add_argument(
         "--update-policy",
@@ -13672,13 +14143,14 @@ def _register_install_1(sub) -> None:
     sync_p = sub.add_parser("sync-methodology", help="Update the methodology repo (optional auto-rescue), install guards, and report version/remote status.")
     sync_p.add_argument("--project", type=Path, help="Project adapter used with --target for release-track/WIP checks.")
     sync_p.add_argument("--target", type=Path, help="Adopter repo whose framework pin and WIP state should gate the sync.")
+    sync_p.add_argument("--channel", choices=sorted(CLIENT_FRAMEWORK_CHANNELS), help="Override the update channel for this sync. Otherwise use the target project pin, then the machine channel (default stable).")
     sync_p.add_argument("--skip-update", action="store_true")
     sync_p.add_argument("--no-remote", action="store_true")
     sync_p.add_argument("--allow-non-main", action="store_true", help="Allow sync from a non-main methodology checkout for intentional methodology development.")
     sync_p.add_argument(
         "--auto-rescue-local-changes",
         action="store_true",
-        help="Preserve dirty methodology checkout changes on a local rescue branch, reset release main to upstream, and re-run. This is already the default when invoked from outside the methodology repo.",
+        help="Preserve dirty methodology checkout changes on a local rescue branch, reset the selected release branch to upstream, and re-run. This is already the default when invoked from outside the methodology repo.",
     )
     sync_p.add_argument(
         "--no-auto-rescue-local-changes",
@@ -14420,8 +14892,10 @@ def _register_builder_verbs_1(sub) -> None:
         "action",
         choices=["list", "show", "fields"],
         help=(
-            "list: the board in its own position order. show: one card plus its issue body. "
-            "fields: the LIVE Status/Item Type option names, so nothing has to guess a column."
+            "list: the cards in pull order -- highest priority first, board position within a "
+            "priority (--position for the raw board order). show: one card plus its issue body. "
+            "fields: the LIVE Status/Item Type/Priority option names, so nothing has to guess a "
+            "column."
         ),
     )
     board_p.add_argument("number", nargs="?", help="The issue number, for `show`.")
@@ -14441,6 +14915,14 @@ def _register_builder_verbs_1(sub) -> None:
         action="store_true",
         help="Include the statuses `builderGithub.hiddenStatuses` hides (Done, by default).",
     )
+    board_p.add_argument(
+        "--position",
+        action="store_true",
+        help=(
+            "list: the board's raw position order, ignoring priority. Default is pull order: "
+            "`builderGithub.priorityField` (Priority) first, board position within a priority."
+        ),
+    )
     board_p.add_argument("--json", action="store_true", help="Emit a stable JSON envelope.")
     board_p.add_argument(
         "--fresh",
@@ -14452,16 +14934,18 @@ def _register_builder_verbs_1(sub) -> None:
     issue_p = sub.add_parser(
         "issue",
         help=(
-            "Read and comment on the board repo's issues: show|comments|find|comment. The only "
-            "writes are comments -- never a label, a state or an assignee."
+            "Read, comment on and close the board repo's issues: show|comments|find|comment|close. "
+            "The writes are a comment and a verified close -- never a label, an assignee or the "
+            "board."
         ),
     )
     issue_p.add_argument(
         "action",
-        choices=["show", "comments", "find", "comment"],
+        choices=["show", "comments", "find", "comment", "close"],
         help=(
             "show: body, state, labels, assignees and board status. comments: the thread, oldest "
-            "first. find: issues by label and text. comment: post one stamped comment."
+            "first. find: issues by label and text. comment: post one stamped comment. close: "
+            "close a built issue as completed once every acceptance criterion has evidence."
         ),
     )
     issue_p.add_argument("number", nargs="?", help="The issue number.")
@@ -14492,6 +14976,26 @@ def _register_builder_verbs_1(sub) -> None:
     )
     issue_p.add_argument("--body", help="comment: the comment text.")
     issue_p.add_argument("--body-file", help="comment: a file holding the comment text.")
+    issue_p.add_argument(
+        "--pr",
+        action="append",
+        default=[],
+        metavar="N",
+        help="close: a merged PR that built the item (repeatable; at least one).",
+    )
+    issue_p.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="N=TEXT",
+        help=(
+            "close: how acceptance criterion N (counting from 1, in the issue's order) was "
+            "verified. One per criterion; every criterion needs one. A card with no "
+            "`Acceptance criteria`/`Done when` heading closes on criteria you infer: give "
+            "--evidence '1=...' --evidence '2=...' (numbered without gaps; each states a criterion and how it "
+            "was met), and the closing comment records them as inferred."
+        ),
+    )
     issue_p.add_argument("--json", action="store_true", help="Emit a stable JSON envelope.")
     issue_p.add_argument(
         "--fresh", action="store_true", help="Bypass the board cache when reading board status."

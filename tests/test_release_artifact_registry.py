@@ -83,3 +83,12 @@ def test_the_registry_is_not_vacuous():
     assert "bin/tautline" in registered
     assert "src/tautline_methodology/cli.py" in registered
     assert len(_shipped_modules()) >= 20
+
+
+def test_every_registered_artifact_ships_in_the_public_export(cli):
+    """`cut-release` refuses when a registered artifact is missing, and the public tree is built
+    by the export, so an artifact the export holds back would make a release from it impossible."""
+    held_back = sorted(
+        rel for rel in _registered_paths() if not cli.public_release_export_path_included(Path(rel))
+    )
+    assert not held_back, f"registered release artifacts the public export leaves out: {held_back}"

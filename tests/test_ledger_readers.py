@@ -371,11 +371,12 @@ def test_decisions_report_mixed_valid_and_invalid_targets_isolates_the_bad_one(c
 def test_decisions_report_missing_adapter_degrades_to_a_visible_error_not_a_crash(cli, tmp_path, capsys):
     target = tmp_path / "no-adapter"
     target.mkdir()
+    # Still no crash, but no longer a false empty report with exit 0: nothing was read.
     rc = cli.decisions_report(_report_ns(target=[target]))
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "(no decisions recorded in scope)" in out
-    assert f"target_error: {target}" in out
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "(no decisions recorded in scope)" not in captured.out + captured.err
+    assert f"target_error: {target}" in captured.err
 
 
 def test_decisions_report_falls_back_to_lane_when_repo_blank(cli, tmp_path, capsys):
@@ -560,11 +561,12 @@ def test_inbox_empty_scope_prints_placeholder(cli, tmp_path, capsys):
 def test_inbox_missing_adapter_degrades_to_a_visible_error_not_a_crash(cli, tmp_path, capsys):
     target = tmp_path / "no-adapter"
     target.mkdir()
+    # Still no crash, but no longer a false "empty" with exit 0: nothing was read, so it fails.
     rc = cli.inbox(_inbox_ns(target=[target]))
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "inbox is empty" in out
-    assert f"target_error: {target}" in out
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "inbox is empty" not in captured.out + captured.err
+    assert f"target_error: {target}" in captured.err
 
 
 # ---------------------------------------------------------------------------------------------

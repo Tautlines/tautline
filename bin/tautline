@@ -13,6 +13,20 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+# Interpreter guard. Tautline needs Python 3.12+; on older Pythons the CLI starts and then core
+# verbs fail with errors that never name the version. This block must stay parseable by Python 3.9
+# so the message can print. A hook command (any ``-hook`` verb or ``--hook``) and ``builder-guard``
+# are exempt and behave as they always did: they must never wedge a lane (see the fail-open note
+# below). The test is deliberately wide: any such token anywhere in argv skips the guard.
+if sys.version_info < (3, 12) and not any(
+    a == "--hook" or a == "builder-guard" or a.endswith("-hook") for a in sys.argv[1:]
+):
+    raise SystemExit(
+        "tautline needs Python 3.12 or newer, but this is Python %d.%d.%d (%s); install Python "
+        "3.12+ and run tautline with it (for example python3.12 %s) or put it first on PATH"
+        % (*sys.version_info[:3], sys.executable, Path(__file__).resolve())
+    )
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
 if SRC_ROOT.is_dir():

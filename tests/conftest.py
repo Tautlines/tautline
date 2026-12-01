@@ -121,12 +121,29 @@ _OPERATOR_SESSION_ENV = tuple(
     f"{prefix}_METHODOLOGY_{suffix}"
     for prefix in ("TAUTLINE", "MINERVIT")
     for suffix in (
+        "CHANNEL",
         "UPDATE_POLICY",
         "UPDATE_PINS",
         "UPDATE_SIGNERS",
         "AVAILABLE_VERSION",
         "DISABLE_SNAPSHOT_EXEC",
         "DISABLE_AUTO_RESCUE",
+        # The release store the operator's `current` points at. The launcher exports BOTH spellings
+        # (install-cli dual-writes them), and a subprocess test that copies os.environ would
+        # otherwise switch snapshot mode on in the child and publish fixture trees into the real
+        # store, then move its `current`. A test that needs a store exports one under tmp_path.
+        "SNAPSHOT_STORE",
+        # The other managed keys that point a child at the operator's own machine. install-cli
+        # exports both spellings of each, and the old scrub dropped only the TAUTLINE_ alias of
+        # the ones the suite mentions: a subprocess test that ran a CLI from a tree with no .git
+        # could then resolve the operator's REAL checkout and run sync's fetch/merge/reset on it.
+        "CANONICAL_REPO",
+        "REPO",
+        "EXEC_ROOT",
+        "SNAPSHOT_KEEP",
+        "SNAPSHOT_PIN_TTL_HOURS",
+        "RESCUE_STATE_DIR",
+        "ADAPTER_ROOT",
     )
 )
 
@@ -190,6 +207,70 @@ def _no_operator_session_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     for alias in _shadowing_aliases():
         monkeypatch.delenv(alias, raising=False)
+
+
+# Where the operator's release store lives when nothing points elsewhere. Captured at import, before
+# any test can repoint HOME, so it names the REAL one.
+_REAL_DEFAULT_STORE = Path(os.path.expanduser("~")) / ".local" / "share" / "minervit" / "tautline-releases"
+
+
+def _under_real_release_store(path) -> bool:
+    """Is `path` the operator's real default release store, or inside it? Looked up at call time so
+    a test can stand in a fake under tmp_path; resolved too, because tmp and HOME can be symlinked."""
+    real_store = _REAL_DEFAULT_STORE
+    try:
+        raw = Path(os.path.abspath(os.fspath(path)))
+    except TypeError:  # an fd or other non-path destination: not a path write
+        return False
+    for candidate in (raw, raw.resolve(strict=False)):
+        for real in (real_store, real_store.resolve(strict=False)):
+            if candidate == real or real in candidate.parents:
+                return True
+    return False
+
+
+@pytest.fixture(autouse=True)
+def _never_write_the_real_release_store(monkeypatch):
+    """Fail any test that moves a file or makes a symlink inside the operator's real release store.
+
+    The env scrub above keeps the operator's EXPORTED store out of every test and subprocess. This
+    is the second door: with no store key the root falls back to `~/.local/share/minervit/
+    tautline-releases` under HOME, the live store whose `current` every session executes, and a
+    write there re-points that symlink at a fixture tree (issue #755, change 3). It guards WRITES,
+    not path resolution, and sits on `os` itself, so it sees every copy of the CLI module a test
+    loads (several test files load their own) as well as pathlib's `replace`/`rename`/`symlink_to`.
+
+    It CANNOT see a subprocess: a child process has its own `os`. Subprocess tests are covered by
+    the environment scrub above (no store key reaches the child) and by the temporary HOME each of
+    them passes, which moves the default location under tmp_path.
+    """
+    real_replace, real_rename, real_symlink = os.replace, os.rename, os.symlink
+
+    def refuse(destination) -> None:
+        raise AssertionError(
+            f"a test wrote into the real release store ({_REAL_DEFAULT_STORE}) at {destination}. "
+            "Export a store key under tmp_path in the test or run it with a hermetic HOME: the real "
+            "store's `current` is what every session on this machine executes."
+        )
+
+    def guarded_replace(src, dst, *args, **kwargs):
+        if _under_real_release_store(dst):
+            refuse(dst)
+        return real_replace(src, dst, *args, **kwargs)
+
+    def guarded_rename(src, dst, *args, **kwargs):
+        if _under_real_release_store(dst):
+            refuse(dst)
+        return real_rename(src, dst, *args, **kwargs)
+
+    def guarded_symlink(src, dst, *args, **kwargs):
+        if _under_real_release_store(dst):
+            refuse(dst)
+        return real_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", guarded_replace)
+    monkeypatch.setattr(os, "rename", guarded_rename)
+    monkeypatch.setattr(os, "symlink", guarded_symlink)
 
 
 @pytest.fixture

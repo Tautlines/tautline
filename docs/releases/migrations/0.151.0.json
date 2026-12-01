@@ -1,0 +1,24 @@
+{
+  "schema": "minervit-release-migration-report/v1",
+  "version": "0.151.0",
+  "wipSafe": true,
+  "behaviorChanges": [
+    "Builder lanes gain `tautline issue close`, which closes an issue as completed only with per-criterion evidence and a merged PR that mentions the issue; it never writes the project board.",
+    "The builder guard denies builder lanes every route to a protected release branch and allows `gh run rerun <id> --failed`.",
+    "Experimental-channel checkouts update natively via `install-cli --channel experimental` or `sync-methodology --channel experimental`."
+  ],
+  "requiredMigrations": [],
+  "optionalMigrations": [
+    {
+      "id": "update-cli-before-protected-branches",
+      "surface": "project-adapter",
+      "command": "tautline install-cli",
+      "description": "Update every machine's CLI before adding release.protectedBranches or release.workflows to a project adapter; older CLIs reject those keys."
+    }
+  ],
+  "deprecatedSurfaces": [],
+  "productsTested": [],
+  "rollbackNotes": [
+    "Adapters without release.protectedBranches/release.workflows remain compatible with 0.150.1. Returning to 0.150.1 removes `issue close` and the protected-branch guard; issues already closed stay closed."
+  ]
+}

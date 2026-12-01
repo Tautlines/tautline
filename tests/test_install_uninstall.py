@@ -413,13 +413,18 @@ def _snapshot_of_working_tree(dest: Path) -> Path:
     return dest
 
 
-def _fixture_canonical_repo(path: Path) -> str:
+def _fixture_canonical_repo(path: Path, *, release: bool = True) -> str:
     """A minimal but REAL canonical checkout: a git repo carrying bin/tautline + VERSION."""
     (path / "bin").mkdir(parents=True)
     (path / "VERSION").write_text("9.9.9\n", encoding="utf-8")
     cli = path / "bin" / "tautline"
     cli.write_text("#!/bin/sh\nprintf 'canonical-fixture\\n'\n", encoding="utf-8")
     cli.chmod(0o755)
+    # `current` refuses a snapshot that is not a release (no methodology/canonical-rules.md; issue #755).
+    # `release=False` is the incident's shape: no methodology/ folder at all.
+    if release:
+        (path / "methodology").mkdir()
+        (path / "methodology" / "canonical-rules.md").write_text("# fixture rules\n", encoding="utf-8")
     for args in (
         ["init", "-q"],
         ["config", "user.email", "t@example.invalid"],
@@ -564,6 +569,43 @@ def test_install_cli_from_snapshot_materializes_canonical(tmp_path):
     assert (store / canonical_head[:12] / "bin" / "tautline").is_file(), res.stdout
     assert (store / "current").resolve() == (store / canonical_head[:12]).resolve()
     assert f"methodology_repo: {canonical}" in res.stdout, res.stdout
+
+
+def test_install_cli_after_a_refused_swap_says_where_current_still_points(tmp_path):
+    """A refused swap leaves the previous `current` in place, and the shims keep executing it. The
+    report must say so, not that the canonical checkout runs."""
+    snapshot = _snapshot_of_working_tree(tmp_path / "snapshot")
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def install(canonical: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(snapshot / "bin" / "tautline"), "install-cli"],
+            env={
+                "HOME": str(home),
+                "PATH": os.environ["PATH"],
+                "MINERVIT_METHODOLOGY_CANONICAL_REPO": str(canonical),
+            },
+            capture_output=True, text=True, timeout=120,
+        )
+
+    good = tmp_path / "good"
+    good.mkdir()
+    good_head = _fixture_canonical_repo(good)
+    first = install(good)
+    assert first.returncode == 0, first.stderr
+    store = home / STORE_REL
+    assert (store / "current").resolve() == (store / good_head[:12]).resolve()
+
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    _fixture_canonical_repo(stray, release=False)
+    second = install(stray)
+    assert second.returncode == 0, second.stderr
+    assert "refusing to point current" in second.stderr, second.stderr
+    assert (store / "current").resolve() == (store / good_head[:12]).resolve()
+    assert f"still points at {good_head[:12]}" in second.stdout, second.stdout
+    assert "execute the canonical checkout" not in second.stdout, second.stdout
 
 
 # --- Task B9: launcher template v2 -------------------------------------------------------------

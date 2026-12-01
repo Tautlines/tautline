@@ -441,6 +441,10 @@
       "status": "experimental"
     },
     {
+      "name": "standards",
+      "status": "experimental"
+    },
+    {
       "name": "sync-methodology",
       "status": "stable"
     },
@@ -537,10 +541,20 @@
       "status": "stable"
     },
     {
+      "name": "build-heartbeat",
+      "path": "plugins/tautline-ops/skills/build-heartbeat/SKILL.md",
+      "status": "stable"
+    },
+    {
       "name": "database-migration-collision",
       "path": "plugins/tautline-ops/skills/database-migration-collision/SKILL.md",
       "status": "stable"
+    },
+    {
+      "name": "heartbeat-mode",
+      "path": "plugins/tautline-ops/skills/heartbeat-mode/SKILL.md",
+      "status": "stable"
     }
   ],
-  "version": "0.150.1"
+  "version": "0.152.0"
 }

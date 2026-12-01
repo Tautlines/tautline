@@ -13,8 +13,10 @@ backstop -- per-change exercise of NEW lines is recommendation #7 Part 2 (diff-c
 """
 
 import configparser
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -80,3 +82,36 @@ def test_the_coverage_ratchet_actually_fires():
         f"{COVERAGE_WORKFLOW.name} carries the blocking coverage ratchet, so it must fire on "
         "pushes to a real branch; a cron-only workflow on a non-default branch never runs."
     )
+
+
+def _git_ignores(name: str) -> bool | None:
+    """Whether git ignores `name` at the repository root; None where this is not a git checkout."""
+    done = subprocess.run(["git", "-C", str(REPO_ROOT), "check-ignore", "-q", name], capture_output=True)
+    return {0: True, 1: False}.get(done.returncode)
+
+
+def test_a_coverage_run_leaves_no_file_the_release_scan_can_see():
+    """A coverage run with parallel workers writes `.coverage.<host>.<pid>.<random>` data files into
+    the checkout while it runs. They are binary, so the release scan reports any it can see as a
+    file it could not read, and `public-release-check` then failed whenever one existed at that
+    moment: in the coverage job only, never in the per-PR run, which measures no coverage. Git
+    ignoring them is what keeps the scan, which lists files the way git does, from seeing them."""
+    if _git_ignores(".coverage") is None:
+        pytest.skip("not a git checkout")
+    for name in (".coverage", ".coverage.runner-1.4242.XqZrTbLx", ".coverage.host.1.a"):
+        assert _git_ignores(name), f"{name} is written by a coverage run and must be git-ignored"
+    assert _git_ignores(".coveragerc") is False, "the coverage config is tracked and must stay visible"
+
+
+def test_a_stray_coverage_data_file_is_not_a_release_scan_finding(cli):
+    """The same, end to end: with a worker's data file lying in the checkout, the scan of this tree
+    reports nothing for it."""
+    if _git_ignores(".coverage") is None:
+        pytest.skip("not a git checkout")
+    stray = REPO_ROOT / ".coverage.release-scan-test.1.Xstray"
+    stray.write_bytes(b"SQLite format 3\x00" + bytes(range(256)))
+    try:
+        issues = cli.public_release_issues()
+    finally:
+        stray.unlink()
+    assert not [issue for issue in issues if issue["path"] == stray.name], issues

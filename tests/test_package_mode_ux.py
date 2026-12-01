@@ -119,6 +119,8 @@ def _runtime_tree(root: Path, adapter_marker: str | None = None) -> None:
     schema_dest = root / "methodology" / "adapter-schema.json"
     schema_dest.parent.mkdir(parents=True)
     shutil.copy2(ADAPTER_SCHEMA, schema_dest)
+    # `current` refuses a snapshot that is not a release (no methodology/canonical-rules.md; issue #755).
+    shutil.copy2(REPO_ROOT / "methodology" / "canonical-rules.md", schema_dest.parent / "canonical-rules.md")
     manifest_dest = root / "plugins" / "tautline-core" / ".codex-plugin" / "plugin.json"
     manifest_dest.parent.mkdir(parents=True)
     shutil.copy2(PLUGIN_MANIFEST, manifest_dest)

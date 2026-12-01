@@ -80,6 +80,22 @@
         "upgradePathTest": {
           "type": "string",
           "description": "Path to the test that proves a deployed user survives the release. The one release gate that stays."
+        },
+        "protectedBranches": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!@$)(?![-/])(?!.*\\.\\.)(?!.*@\\{)(?!.*//)(?!.*(?:^|/)\\.)(?!.*\\.lock(?:/|$))[^\\x00-\\x20\\x7f~^:?*\\[\\\\]+(?<![/.])(?![\\s\\S])"
+          },
+          "description": "Production branches a builder lane may never release to, added to any the builder guard already protects for this repository. The guard denies builder lanes every push to them, every merge into them, re-runs of their runs and deployment approvals; a human decides every release. `refs/heads/x` and `heads/x` mean `x`; remote-tracking names such as `origin/x` are rejected."
+        },
+        "workflows": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "The workflows (name or file) that release the protected branches. Builder lanes may not dispatch, enable, disable or re-run them."
         }
       }
     },
@@ -180,6 +196,7 @@
         "projectNumber":  { "type": "integer", "minimum": 1 },
         "statusField":    { "type": "string", "default": "Status" },
         "typeField":      { "type": "string", "default": "Item Type" },
+        "priorityField":  { "type": "string", "default": "Priority", "description": "The field `board list` pulls by: highest priority first, board position within a priority. A project single-select or an org issue field shown as a column." },
         "hiddenStatuses": { "type": "array", "items": { "type": "string" }, "default": ["Done"], "description": "Columns `board list` hides unless asked for by name." },
         "debtLabel":      { "type": "string", "default": "tech-debt", "description": "The one label `debt file` applies. Off-board by construction." }
       }
